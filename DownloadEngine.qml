@@ -30,10 +30,17 @@ Item {
   property var lastCommand: []
   property int statJobId: -1
   property int metadataJobId: -1
+  property int convertJobId: -1
   property bool _dirty: false
 
   readonly property string metadataHelper: {
     var raw = String(Qt.resolvedUrl("bin/embed-metadata.py"))
+    if (raw.indexOf("file://") === 0) raw = raw.slice(7)
+    try { return decodeURIComponent(raw) } catch (error) { return raw }
+  }
+
+  readonly property string convertHelper: {
+    var raw = String(Qt.resolvedUrl("bin/convert-media.py"))
     if (raw.indexOf("file://") === 0) raw = raw.slice(7)
     try { return decodeURIComponent(raw) } catch (error) { return raw }
   }
@@ -119,6 +126,8 @@ Item {
     if (list.length === 0) return
     if (!Formats.hasFormat(format)) format = "opus"
     if (!Formats.hasQuality(format, quality)) quality = "best"
+    var embedMeta = Boolean(options.embedMetadata) && Formats.supportsTags(format)
+    var embedThumb = Boolean(options.embedThumbnail) && Formats.supportsThumbnail(format)
     for (var i = 0; i < list.length; i++) {
       var url = String(list[i] || "").trim()
       if (url === "") continue
@@ -138,6 +147,7 @@ Item {
         filepath: "",
         privateDir: "",
         manifest: [],
+        files: [],
         fileCount: 0,
         _recordError: false,
         _pendingFile: "",
@@ -146,8 +156,8 @@ Item {
         playlists: Boolean(options.playlists),
         cookies: String(options.cookies),
         template: String(options.template),
-        embedMetadata: Boolean(options.embedMetadata),
-        embedThumbnail: Boolean(options.embedThumbnail)
+        embedMetadata: embedMeta,
+        embedThumbnail: embedThumb
       })
     }
     notifyNow()
@@ -251,23 +261,25 @@ Item {
       }
       args.push("-f", selector)
     } else {
+      // AC-3, E-AC-3 and WavPack are not in yt-dlp's -x codec table, so they
+      // are extracted to a lossless WAV and converted by convert-media.py.
+      var extract = Formats.extractFormat(format)
       args.push("-f", "bestaudio/best")
       args.push("-x")
-      args.push("--audio-format", format)
-      if (!Formats.isLosslessContainer(format)) {
+      args.push("--audio-format", extract)
+      if (!Formats.isLosslessContainer(extract)) {
         // 0 is the best VBR setting for MP3; explicit bitrates otherwise.
         if (String(job.quality) === "best")
-          args.push("--audio-quality", format === "opus" ? "192K" : "0")
+          args.push("--audio-quality", extract === "opus" ? "192K" : "0")
         else
           args.push("--audio-quality", String(job.quality))
       }
       if (job.embedThumbnail) {
-        // Opus and FLAC cover art is written with mutagen; MP3/M4A use ffmpeg.
-        // WAV has no tag chunk for art. Skip unsupported cases so the download
-        // still completes instead of failing in postprocessing.
+        // Opus and FLAC cover art is written with mutagen; MP3/M4A/ALAC use
+        // ffmpeg. Formats without artwork support already have embedThumbnail
+        // cleared at enqueue.
         var needsMutagen = format === "opus" || format === "flac"
-        var supportsThumbnail = format === "mp3" || format === "m4a" || needsMutagen
-        if (supportsThumbnail && (!needsMutagen || engine.mutagenOk)) {
+        if (!needsMutagen || engine.mutagenOk) {
           args.push("--embed-thumbnail")
           args.push("--convert-thumbnails", "jpg")
         }
@@ -302,6 +314,8 @@ Item {
       }
       job.filepath = filepath
       job.fileCount = Number(job.fileCount || 0) + 1
+      if (!job.files) job.files = []
+      job.files.push(job.filepath)
       job._pendingFile = job.filepath
       pairManifest(job)
       job.progress = 100
@@ -366,6 +380,66 @@ Item {
   function number(value) {
     var n = parseFloat(String(value === undefined || value === null ? "" : value))
     return isFinite(n) ? n : -1
+  }
+
+  function effectiveBitrate(job) {
+    if (job.format !== "ac3" && job.format !== "eac3") return ""
+    var digits = String(job.quality === "best" ? "640" : job.quality)
+      .replace(/[^0-9]/g, "")
+    return digits === "" ? "640" : digits
+  }
+
+  function startConversion(job) {
+    var records
+    if (job.manifest && job.manifest.length > 0) {
+      records = job.manifest
+    } else if (job.files && job.files.length > 0) {
+      records = job.files.map(function(file) { return { file: file, info: "" } })
+    } else {
+      finishJob(job, "error", "No files were produced to convert")
+      return
+    }
+    job.status = "processing"
+    notifyNow()
+    convertJobId = job.id
+    convertProc.payload = {
+      outdir: expandPath(job.dir),
+      records: records,
+      target: job.format,
+      bitrate: effectiveBitrate(job)
+    }
+    convertProc.command = ["python3", convertHelper]
+    convertProc.running = true
+  }
+
+  function startMetadata(job) {
+    job.status = "processing"
+    notifyNow()
+    metadataJobId = job.id
+    metadataProc.payload = {
+      private_dir: job.privateDir,
+      outdir: expandPath(job.dir),
+      records: job.manifest
+    }
+    metadataProc.command = ["python3", metadataHelper]
+    metadataProc.running = true
+  }
+
+  function readConvertResult(text) {
+    var raw = String(text || "").trim()
+    if (raw === "") return null
+    try {
+      var parsed = JSON.parse(raw)
+      if (!parsed || !Array.isArray(parsed.records)) return null
+      for (var i = 0; i < parsed.records.length; i++) {
+        var record = parsed.records[i]
+        if (!record || typeof record.file !== "string" || record.file === "") return null
+        if (typeof record.info !== "string") return null
+      }
+      return parsed.records
+    } catch (error) {
+      return null
+    }
   }
 
   function lastError(text) {
@@ -469,16 +543,15 @@ Item {
         finishJob(job, "error", "No metadata records were produced")
         return
       }
-      job.status = "processing"
-      notifyNow()
-      metadataJobId = job.id
-      metadataProc.payload = {
-        private_dir: job.privateDir,
-        outdir: expandPath(job.dir),
-        records: job.manifest
-      }
-      metadataProc.command = ["python3", metadataHelper]
-      metadataProc.running = true
+    }
+
+    if (Formats.needsConversion(job.format)) {
+      startConversion(job)
+      return
+    }
+
+    if (job.embedMetadata) {
+      startMetadata(job)
       return
     }
 
@@ -501,6 +574,7 @@ Item {
     notifyNow()
     if (privateDirProc.running) privateDirProc.running = false
     else if (proc.running) proc.running = false
+    else if (convertProc.running) convertProc.running = false
     else if (metadataProc.running) metadataProc.running = false
     else finishJob(job, "cancelled", "")
   }
@@ -520,6 +594,7 @@ Item {
     job.filepath = ""
     job.privateDir = ""
     job.manifest = []
+    job.files = []
     job.fileCount = 0
     job._recordError = false
     job._pendingFile = ""
@@ -608,6 +683,53 @@ Item {
       }
       if (exitCode === 0) engine.finishJob(job, "done", "")
       else engine.finishJob(job, "error", "Metadata could not be written privately")
+    }
+  }
+
+  // Private ffmpeg conversion for codecs yt-dlp cannot produce (AC-3, E-AC-3,
+  // WavPack, AV1 and VP9). The helper renames each result into place, removes
+  // the intermediate, and returns the final file paths so the metadata helper
+  // sees the converted files.
+  Process {
+    id: convertProc
+    property var payload: ({})
+    command: ["python3", convertHelper]
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(convertProc.payload) + "\n")
+    stdout: StdioCollector {
+      id: convertOut
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: convertErr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.jobById(engine.convertJobId)
+      engine.convertJobId = -1
+      if (!job) {
+        engine.pump()
+        return
+      }
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode !== 0) {
+        engine.finishJob(job, "error", "Could not convert to " + Formats.shortLabel(job.format))
+        return
+      }
+      var updated = engine.readConvertResult(convertOut.text)
+      if (!updated) {
+        engine.finishJob(job, "error", "The converted file manifest was invalid")
+        return
+      }
+      job.manifest = updated
+      job.fileCount = updated.length
+      if (updated.length > 0) job.filepath = updated[updated.length - 1].file
+      if (job.embedMetadata) engine.startMetadata(job)
+      else engine.finishJob(job, "done", "")
     }
   }
 

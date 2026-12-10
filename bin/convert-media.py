@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Private ffmpeg conversion for codecs yt-dlp cannot produce directly.
+
+The QML engine sends one JSON line on stdin:
+
+    {
+      "outdir": "/home/user/Music",
+      "records": [
+        {"file": "/home/user/Music/id.wav", "info": "/run/user/1000/id.info.json"}
+      ],
+      "target": "ac3",          # ac3 | eac3 | wv | av1 | vp9
+      "bitrate": "640"          # kbps for ac3/eac3, "" otherwise
+    }
+
+Only the AC-3, E-AC-3, WavPack, AV1 and VP9 targets are accepted; every other
+format is handled by yt-dlp itself. The helper converts each allow-listed
+file, renames the result into place, removes the intermediate, and prints the
+converted records on stdout so bin/embed-metadata.py tags the final files.
+
+Security matches bin/embed-metadata.py: each file must resolve inside
+`outdir`, be a regular file with one hard link and no symlinks in its path.
+Codec flags are fixed strings; titles and remote IDs never enter a child
+process command line.
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+TARGETS = {
+    "ac3": {"ext": ".ac3", "audio": True},
+    "eac3": {"ext": ".eac3", "audio": True},
+    "wv": {"ext": ".wv", "audio": True},
+    "av1": {"ext": ".mkv", "audio": False},
+    "vp9": {"ext": ".mkv", "audio": False},
+}
+
+
+def log(message: str) -> None:
+    print(f"convert-media: {message}", file=sys.stderr)
+
+
+def absolute(raw: object, label: str) -> Path:
+    if not isinstance(raw, str) or raw == "":
+        raise ValueError(f"missing {label}")
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError(f"{label} must be absolute")
+    return Path(os.path.abspath(path))
+
+
+def safe_file(raw: object, root_lexical: Path, root_resolved: Path, label: str) -> Path:
+    """Return a resolved regular file inside root, rejecting symlinks/escapes."""
+    lexical = absolute(raw, label)
+    root_lexical = Path(os.path.abspath(root_lexical))
+    if not lexical.is_relative_to(root_lexical):
+        raise ValueError(f"{label} is outside its root")
+    relative = lexical.relative_to(root_lexical)
+    if not relative.parts:
+        raise ValueError(f"{label} is the root itself")
+
+    current = root_lexical
+    for part in relative.parts:
+        current = current / part
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            raise ValueError(f"{label} is missing")
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"{label} uses a symlink")
+
+    resolved = lexical.resolve(strict=True)
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"{label} resolves outside its root")
+    info = resolved.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} is not a regular file")
+    if info.st_nlink != 1:
+        raise ValueError(f"{label} has multiple hard links")
+    return resolved
+
+
+def command_for(target: str, source: Path, destination: Path, bitrate: str) -> list[str]:
+    common = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
+    if target == "ac3":
+        return [*common, "-vn", "-c:a", "ac3", "-b:a", f"{bitrate}k", str(destination)]
+    if target == "eac3":
+        # FFmpeg's E-AC-3 encoder is still flagged experimental.
+        return [*common, "-vn", "-strict", "-2", "-c:a", "eac3", "-b:a", f"{bitrate}k", str(destination)]
+    if target == "wv":
+        return [*common, "-vn", "-c:a", "wavpack", str(destination)]
+    if target == "av1":
+        return [*common, "-map", "0:v", "-map", "0:a?",
+                "-c:v", "libsvtav1", "-preset", "6", "-crf", "30", "-c:a", "copy",
+                str(destination)]
+    if target == "vp9":
+        return [*common, "-map", "0:v", "-map", "0:a?",
+                "-c:v", "libvpx-vp9", "-crf", "31", "-b:v", "0", "-row-mt", "1", "-c:a", "copy",
+                str(destination)]
+    raise ValueError("unknown target")
+
+
+def main() -> int:
+    line = sys.stdin.readline()
+    if line.strip() == "":
+        log("missing manifest")
+        return 2
+    try:
+        payload = json.loads(line)
+        target = payload.get("target")
+        if target not in TARGETS:
+            raise ValueError("unknown target")
+        bitrate = payload.get("bitrate", "")
+        if target in ("ac3", "eac3"):
+            if not (isinstance(bitrate, str) and bitrate.isdigit() and 32 <= int(bitrate) <= 1536):
+                raise ValueError("invalid bitrate")
+        else:
+            bitrate = ""
+        out_lexical = absolute(payload.get("outdir"), "outdir")
+        records = payload.get("records")
+        if not isinstance(records, list) or not records:
+            raise ValueError("missing records")
+    except Exception:
+        log("invalid manifest")
+        return 2
+
+    try:
+        out_resolved = out_lexical.resolve(strict=True)
+    except OSError:
+        log("output directory is missing")
+        return 1
+    if not out_resolved.is_dir():
+        log("output directory is missing")
+        return 1
+
+    converted_records: list[dict] = []
+    failures = 0
+    for record in records:
+        temp: Path | None = None
+        source: Path | None = None
+        try:
+            if not isinstance(record, dict):
+                raise ValueError("invalid record")
+            source = safe_file(record.get("file"), out_lexical, out_resolved, "file")
+            info = record.get("info")
+            if not isinstance(info, str):
+                info = ""
+
+            specification = TARGETS[target]
+            ext = specification["ext"]
+            final = source if source.suffix.lower() == ext else source.with_suffix(ext)
+            temp = final.parent / f".{final.stem}.conv-{secrets.token_hex(6)}{final.suffix}"
+
+            result = subprocess.run(
+                command_for(target, source, temp, bitrate),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError("ffmpeg could not convert the file")
+            os.replace(temp, final)
+            temp = None
+            if final != source:
+                os.remove(source)
+            converted_records.append({"file": str(final), "info": info})
+        except Exception:
+            # Never include a path in this diagnostic.
+            log("refused or failed a media conversion")
+            failures += 1
+        finally:
+            if temp is not None:
+                try:
+                    temp.unlink()
+                except FileNotFoundError:
+                    pass
+
+    print(json.dumps({"records": converted_records}))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        # Do not emit a traceback that could contain private paths or values.
+        log("internal failure")
+        sys.exit(1)

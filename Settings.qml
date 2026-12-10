@@ -171,12 +171,12 @@ FocusScope {
         width: parent.width
         spacing: Style.space(8)
 
-        Dropdown {
+        GroupedDropdown {
           id: formatDrop
           Layout.preferredWidth: Style.space(170)
           label: "Format"
           value: "opus"
-          options: Formats.allFormats()
+          options: Formats.groupedFormats()
           foreground: page.fg
           accent: page.accent
           fontFamily: page.fontFamily
@@ -355,7 +355,7 @@ FocusScope {
 
       SettingsToggle {
         label: "Embed cover art"
-        description: "MP3 and M4A use ffmpeg. Opus and FLAC need the python-mutagen package; without it they download without art."
+        description: "MP3, M4A and ALAC use ffmpeg. Opus and FLAC need the python-mutagen package; without it they download without art. WAV, WavPack, AC-3 and E-AC-3 skip cover art."
         checked: page.embedThumbnail
         foreground: page.fg
         fontFamily: page.fontFamily

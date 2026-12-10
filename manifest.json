@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "ddrglazer.ytdlp",
   "name": "yt-dlp Downloads",
-  "version": "1.0.2",
+  "version": "1.2.0",
   "author": "ddrglazer",
-  "description": "Download audio and video with yt-dlp from the Omarchy bar: Opus, MP3, FLAC, M4A, WAV, MP4, MKV and WebM, with per-download quality and folder choices.",
+  "description": "Download audio and video with yt-dlp from the Omarchy bar: Opus, MP3, FLAC, ALAC, WavPack, M4A, WAV, AC-3, E-AC-3, MP4, MKV, WebM, AV1 and VP9, with per-download quality, folder choices, and a Spotify link bypass.",
   "license": "MIT",
   "kinds": [
     "bar-widget"
@@ -26,7 +26,17 @@
       "video",
       "opus",
       "mp3",
-      "flac"
+      "flac",
+      "alac",
+      "wavpack",
+      "wv",
+      "ac3",
+      "eac3",
+      "dolby",
+      "av1",
+      "vp9",
+      "spotify",
+      "song"
     ],
     "allowMultiple": false,
     "defaultSection": "left",

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Regression tests for the private media conversion helper.
+
+Run from the plugin root:
+    python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+HELPER = PLUGIN / "bin" / "convert-media.py"
+
+
+def make_wav(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+            "-t", "0.05", "-c:a", "pcm_s16le", str(path),
+        ],
+        check=True,
+    )
+
+
+def make_mkv(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=256x144:rate=5",
+            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+            "-t", "0.4", "-c:v", "libx264", "-preset", "ultrafast",
+            "-c:a", "aac", "-shortest", str(path),
+        ],
+        check=True,
+    )
+
+
+def codec_of(path: Path, stream: str) -> str:
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", stream,
+            "-show_entries", "stream=codec_name",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+class ConvertMediaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.top = Path(tempfile.mkdtemp(prefix="ytdlp-conv-test-"))
+        self.outdir = self.top / "output"
+        self.outside = self.top / "outside"
+        self.outdir.mkdir()
+        self.outside.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.top, ignore_errors=True)
+
+    def payload(self, records: list[dict], target: str, bitrate: str | None = None) -> dict:
+        return {
+            "outdir": str(self.outdir),
+            "records": records,
+            "target": target,
+            "bitrate": "" if bitrate is None else bitrate,
+        }
+
+    def run_helper(self, payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(HELPER)],
+            input=json.dumps(payload) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_convert_wav_to_ac3(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+
+        result = self.run_helper(self.payload(
+            [{"file": str(media), "info": "track.info.json"}], "ac3", "384"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = Path(json.loads(result.stdout)["records"][0]["file"])
+        self.assertTrue(final.exists())
+        self.assertTrue(final.name.endswith(".ac3"))
+        self.assertFalse(media.exists())
+        self.assertEqual(codec_of(final, "a:0"), "ac3")
+
+    def test_convert_eac3(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+
+        result = self.run_helper(self.payload([{"file": str(media), "info": ""}], "eac3", "384"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = Path(json.loads(result.stdout)["records"][0]["file"])
+        self.assertTrue(final.exists())
+        self.assertTrue(final.name.endswith(".eac3"))
+        self.assertEqual(codec_of(final, "a:0"), "eac3")
+
+    def test_convert_wavpack(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+
+        result = self.run_helper(self.payload([{"file": str(media), "info": ""}], "wv"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = Path(json.loads(result.stdout)["records"][0]["file"])
+        self.assertTrue(final.exists())
+        self.assertTrue(final.name.endswith(".wv"))
+        self.assertEqual(codec_of(final, "a:0"), "wavpack")
+
+    def test_convert_av1_video(self) -> None:
+        media = self.outdir / "clip.mkv"
+        make_mkv(media)
+
+        result = self.run_helper(self.payload([{"file": str(media), "info": ""}], "av1"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = Path(json.loads(result.stdout)["records"][0]["file"])
+        self.assertTrue(final.exists())
+        self.assertTrue(final.name.endswith(".mkv"))
+        self.assertEqual(codec_of(final, "v:0"), "av1")
+
+    def test_convert_vp9_video(self) -> None:
+        media = self.outdir / "clip.mkv"
+        make_mkv(media)
+
+        result = self.run_helper(self.payload([{"file": str(media), "info": ""}], "vp9"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = Path(json.loads(result.stdout)["records"][0]["file"])
+        self.assertTrue(final.exists())
+        self.assertTrue(final.name.endswith(".mkv"))
+        self.assertEqual(codec_of(final, "v:0"), "vp9")
+
+    def test_target_outside_output_rejected(self) -> None:
+        decoy = self.outside / "decoy.wav"
+        make_wav(decoy)
+        before = decoy.read_bytes()
+
+        result = self.run_helper(self.payload([{"file": str(decoy), "info": ""}], "ac3", "384"))
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(decoy.read_bytes(), before)
+
+    def test_symlinked_media_rejected(self) -> None:
+        decoy = self.outside / "decoy.wav"
+        make_wav(decoy)
+        before = decoy.read_bytes()
+        link = self.outdir / "link.wav"
+        link.symlink_to(decoy)
+
+        result = self.run_helper(self.payload([{"file": str(link), "info": ""}], "ac3", "384"))
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(decoy.read_bytes(), before)
+        self.assertTrue(decoy.exists())
+
+    def test_unknown_target_rejected(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+
+        result = self.run_helper(self.payload([{"file": str(media), "info": ""}], "mp3", "384"))
+
+        self.assertEqual(result.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

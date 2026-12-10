@@ -19,6 +19,13 @@ FocusScope {
   property bool _autoPaste: false
   property string lastAutoPasted: ""
   property alias inputField: urlField
+  property var spotifyPending: null
+  readonly property bool resolvingSpotify: spotifyProc.running
+  readonly property string spotifyHelper: {
+    var raw = String(Qt.resolvedUrl("bin/spotify-resolve.py"))
+    if (raw.indexOf("file://") === 0) raw = raw.slice(7)
+    try { return decodeURIComponent(raw) } catch (error) { return raw }
+  }
 
   readonly property var engine: panel ? panel.engine : null
   readonly property color fg: panel ? panel.foreground : Color.foreground
@@ -65,6 +72,20 @@ FocusScope {
     return /^https?:\/\//i.test(String(text || "").trim())
   }
 
+  function isSpotifyUrl(url) {
+    var value = String(url || "").trim()
+    if (/^https?:\/\/spotify\.link\//i.test(value)) return true
+    return /^https?:\/\/(open\.spotify\.com|spotify\.com)\//i.test(value)
+      && /\/(track|album|playlist)\//i.test(value)
+  }
+
+  function spotifyUrls(urls) {
+    var result = []
+    for (var i = 0; i < urls.length; i++)
+      if (isSpotifyUrl(urls[i])) result.push(urls[i])
+    return result
+  }
+
   function pasteClipboard(auto) {
     _autoPaste = auto === true
     if (clipProc.running) clipProc.running = false
@@ -101,6 +122,7 @@ FocusScope {
       errorText = panel.toolError
       return
     }
+    if (spotifyProc.running) return
     var parts = urlField.text.trim().split(/[\s,]+/)
     var urls = []
     for (var i = 0; i < parts.length; i++)
@@ -115,13 +137,28 @@ FocusScope {
       dirField.focus = true
       return
     }
-    if (!panel.startDownload(urls, formatDrop.value, qualityDrop.value, directory)) {
+    if (spotifyUrls(urls).length > 0) {
+      spotifyPending = {
+        format: formatDrop.value,
+        quality: qualityDrop.value,
+        directory: directory
+      }
+      errorText = ""
+      spotifyProc.input = JSON.stringify({ urls: urls })
+      spotifyProc.running = true
+      return
+    }
+    finishStart(urls, formatDrop.value, qualityDrop.value, directory)
+  }
+
+  function finishStart(urls, format, quality, directory) {
+    if (!panel.startDownload(urls, format, quality, directory)) {
       errorText = panel.toolError || "Could not start the download"
       return
     }
     urlField.text = ""
     dirTouched = false
-    dirField.text = defaultDirFor(formatDrop.value)
+    dirField.text = defaultDirFor(format)
     errorText = ""
   }
 
@@ -151,6 +188,35 @@ FocusScope {
         card.dirTouched = true
         card.errorText = ""
       }
+    }
+  }
+
+  Process {
+    id: spotifyProc
+    property string input: ""
+    command: ["python3", card.spotifyHelper]
+    stdinEnabled: true
+    onStarted: write(spotifyProc.input + "\n")
+    stdout: StdioCollector {
+      id: spotifyOut
+      waitForEnd: true
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      var pending = card.spotifyPending
+      card.spotifyPending = null
+      if (!pending) return
+      if (exitCode !== 0) {
+        card.errorText = "Could not resolve the Spotify link"
+        return
+      }
+      var result = null
+      try { result = JSON.parse(String(spotifyOut.text || "")) } catch (error) {}
+      if (!result || !Array.isArray(result.urls) || result.urls.length === 0) {
+        card.errorText = "Could not resolve the Spotify link"
+        return
+      }
+      card.finishStart(result.urls, pending.format, pending.quality, pending.directory)
     }
   }
 
@@ -212,7 +278,7 @@ FocusScope {
       TextField {
         id: urlField
         Layout.fillWidth: true
-        placeholderText: "Paste a video or track link"
+        placeholderText: "Paste a video, track or Spotify link"
         foreground: card.fg
         selectByMouse: true
         onAccepted: card.startDownload()
@@ -248,12 +314,12 @@ FocusScope {
       width: parent.width
       spacing: Style.space(8)
 
-      Dropdown {
+      GroupedDropdown {
         id: formatDrop
         Layout.preferredWidth: Style.space(160)
         label: "Format"
         value: "opus"
-        options: Formats.allFormats()
+        options: Formats.groupedFormats()
         foreground: card.fg
         accent: card.accent
         fontFamily: card.fontFamily
@@ -346,8 +412,16 @@ FocusScope {
       visible: text !== ""
       text: {
         var format = formatDrop.value
+        if (format === "eac3")
+          return "E-AC-3 uses FFmpeg's experimental Dolby Digital Plus encoder; the format itself is a proprietary Dolby spec. Raw streams carry no tags or cover art."
+        if (format === "ac3")
+          return "AC-3 (Dolby Digital) uses FFmpeg's open encoder; its patents have lapsed. Raw streams carry no tags or cover art."
+        if (format === "wv")
+          return "WavPack is an open, lossless format. Text tags are written; cover art is not."
         if (Formats.isLosslessContainer(format))
-          return "FLAC and WAV are lossless containers. Converting a lossy source keeps its quality; it cannot restore detail."
+          return "This is a lossless format. Converting a lossy source keeps its quality; it cannot restore detail."
+        if (format === "av1" || format === "vp9")
+          return "AV1 and VP9 are open, royalty-free codecs re-encoded on this machine. Highest quality per bit, but slower to finish."
         if (Formats.isVideo(format))
           return "Video picks the best video and audio streams up to the quality you choose."
         return ""
@@ -360,14 +434,15 @@ FocusScope {
 
     Button {
       width: parent.width
-      text: card.engine && card.engine.busy ? "Add to queue" : "Download"
+      text: card.resolvingSpotify ? "Resolving…"
+        : (card.engine && card.engine.busy ? "Add to queue" : "Download")
       iconText: "󰇚"
       bordered: true
       focusable: true
       fontSize: Style.font.body
       foreground: card.fg
       fontFamily: card.fontFamily
-      enabled: card.panel ? card.panel.toolsOk : false
+      enabled: card.panel ? (card.panel.toolsOk && !card.resolvingSpotify) : false
       onClicked: card.startDownload()
     }
 

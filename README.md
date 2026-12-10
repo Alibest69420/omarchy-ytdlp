@@ -3,15 +3,20 @@
 A bar widget for [Omarchy](https://omarchy.org/) that downloads audio and video
 with `yt-dlp` without leaving the desktop.
 
-- Audio: **Opus** (default), MP3, FLAC, M4A (AAC), WAV
-- Video: MP4, MKV, WebM
+- Audio: **Opus** (default), MP3, FLAC, ALAC, WavPack, M4A (AAC), WAV,
+  AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus, experimental)
+- Video: MP4, MKV, WebM, AV1 and VP9
 - Best-available quality by default; lower bitrates and resolution caps per download
+- AV1, VP9, WavPack and the Dolby formats are converted by FFmpeg in the same
+  private, no-title-in-argv pipeline as the metadata step
 - Separate default folders for audio and video, editable per download, with a
   native folder picker and one-click shortcuts for extra folders
 - One-at-a-time queue that keeps running when the popup closes; the bar shows
   live progress and the queue has cancel/retry/open-folder actions
 - Clipboard prefill, native completion notifications, metadata and cover art
 - Playlist downloads, browser-cookie support, and a configurable filename template
+- **Spotify link bypass**: paste a Spotify track, album or playlist link and it
+  resolves to YouTube search matches and downloads them (see below)
 
 ## Requirements
 
@@ -107,6 +112,28 @@ plugin. It:
 - The popup can be closed while a download runs; progress stays in the bar.
 - Click the gear, or right-click the bar icon, for defaults, folders, cookies
   and output options.
+- Paste a Spotify `track`, `album` or `playlist` link (or a `spotify.link`
+  shortlink) and it is resolved to YouTube search matches and downloaded at
+  the same format/quality/folder.
+
+## Spotify link bypass
+
+Spotify does not expose downloadable streams, so a Spotify link is translated
+before it reaches yt-dlp. The plugin fetches the public, server-rendered
+Spotify embed page for the link, reads the track list from it (no Spotify
+account or API key needed), and enqueues one `ytsearch1:"artist - title"`
+YouTube search per track. Non-Spotify links in the same paste pass through
+unchanged.
+
+- A **track** becomes one download (the top YouTube match).
+- An **album or playlist** becomes one download per track. Spotify's embed
+  limits the list to 50 tracks, which also caps how much is queued at once.
+- The match is YouTube's best result for the search, so a rare track may
+  surface a cover, lyric video or live version. There is no way to force the
+  exact release through this route.
+- Resolution uses the embed page's own metadata, so a title never enters a
+  child process command line; it only appears in the `ytsearch1:` URL that
+  yt-dlp receives, exactly like a pasted link.
 
 ## Quality notes
 
@@ -127,7 +154,9 @@ Instead:
 3. The file, info and title markers are JSON-encoded, so a malicious title or
    path cannot inject extra manifest lines.
 4. `bin/embed-metadata.py` writes tags with mutagen (Opus) or an ffmetadata file
-   passed to ffmpeg (MP3, FLAC, M4A, WAV, MP4, MKV, WebM). Every target must
+   passed to ffmpeg (MP3, FLAC, ALAC, WavPack, M4A, WAV, MP4, MKV, WebM, AV1,
+   VP9). Raw AC-3/E-AC-3 streams cannot carry tags or cover art, so those are
+   skipped instead of failing the download. Every target must
    resolve inside the selected output folder, be a regular file with one link,
    and contain no symlinks or parent components.
 5. The helper overwrites and deletes the info JSON, ffmetadata file, leftover
@@ -160,6 +189,16 @@ directory that must remain unchanged.
   single-file sources into MP4; MKV accepts the best available streams and
   remuxes them into MKV; WebM keeps WebM sources and re-encodes other sources
   to WebM, since WebM only supports VP8/VP9/AV1 video with Vorbis/Opus audio.
+- **AV1 and VP9** re-encode the downloaded video with FFmpeg (SVT-AV1 and
+  libvpx-vp9) into MKV and copy the audio. Both are open, royalty-free codecs;
+  the encode is slower than a plain remux, which the popup notes.
+- **AC-3 and E-AC-3** are converted by FFmpeg's open Dolby encoders from a
+  lossless WAV intermediate. Raw Dolby streams have no tag facility, so text
+  tags and cover art are skipped; the download still completes. E-AC-3 uses
+  FFmpeg's experimental Dolby Digital Plus encoder, and the format itself is a
+  proprietary Dolby specification.
+- **ALAC and WavPack** are lossless. ALAC lands in an M4A container (like AAC)
+  and keeps cover art; WavPack keeps text tags but skips cover art.
 
 ## Settings
 
@@ -212,11 +251,14 @@ active downloads and clears the queue. Finished files stay in their folders.
 ```
 manifest.json      Plugin metadata and defaults
 Panel.qml          Bar widget, popup lifecycle, notifications, IPC
-DownloadEngine.qml Sequential yt-dlp queue, progress parsing
+DownloadEngine.qml Sequential yt-dlp queue, progress parsing, ffmpeg conversion step
+bin/convert-media.py  Private ffmpeg conversion for AC-3, E-AC-3, WavPack, AV1, VP9
 bin/embed-metadata.py Private tmpfs metadata helper and cleanup
+bin/spotify-resolve.py Spotify link -> ytsearch resolver
 tests/             Regression tests for path confinement and link rejection
 install.sh         Installer wrapper with bar placement prompt
 Card.qml           Download popup
+GroupedDropdown.qml Format picker with "Video" / "Audio" sections
 JobRow.qml         One queue row
 Settings.qml       Settings page
 SettingsToggle.qml Small labeled switch used by settings
