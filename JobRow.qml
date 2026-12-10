@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // One row in the popup queue.
@@ -10,10 +11,10 @@ Item {
   property var job: ({})
   property var panel: null
 
-  readonly property color fg: panel ? panel.foreground : Color.foreground
-  readonly property color dim: panel ? panel.dim : Qt.darker(Color.foreground, 1.5)
-  readonly property color accent: panel ? panel.accent : Color.accent
-  readonly property color urgent: panel ? panel.urgent : Color.urgent
+  readonly property color fg: panel ? panel.foreground : Commons.Color.foreground
+  readonly property color dim: panel ? panel.dim : Qt.darker(Commons.Color.foreground, 1.5)
+  readonly property color accent: panel ? panel.accent : Commons.Color.accent
+  readonly property color urgent: panel ? panel.urgent : Commons.Color.urgent
   readonly property string fontFamily: panel ? panel.fontFamily : Style.font.family
   readonly property bool active: job.status === "downloading" || job.status === "starting" || job.status === "processing"
   readonly property bool showBar: active || job.status === "done"

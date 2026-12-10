@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Labeled toggle row used by the settings page.
@@ -9,7 +10,7 @@ Item {
   property string label: ""
   property string description: ""
   property bool checked: false
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
 
   signal toggled()

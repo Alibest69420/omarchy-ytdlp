@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Formats.js" as Formats
 
@@ -28,10 +29,10 @@ FocusScope {
   }
 
   readonly property var engine: panel ? panel.engine : null
-  readonly property color fg: panel ? panel.foreground : Color.foreground
-  readonly property color dim: panel ? panel.dim : Qt.darker(Color.foreground, 1.5)
-  readonly property color accent: panel ? panel.accent : Color.accent
-  readonly property color urgent: panel ? panel.urgent : Color.urgent
+  readonly property color fg: panel ? panel.foreground : Commons.Color.foreground
+  readonly property color dim: panel ? panel.dim : Qt.darker(Commons.Color.foreground, 1.5)
+  readonly property color accent: panel ? panel.accent : Commons.Color.accent
+  readonly property color urgent: panel ? panel.urgent : Commons.Color.urgent
   readonly property string fontFamily: panel ? panel.fontFamily : Style.font.family
   readonly property real bodyHeight: content.implicitHeight
 
