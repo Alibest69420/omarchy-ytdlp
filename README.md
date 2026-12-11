@@ -200,6 +200,22 @@ directory that must remain unchanged.
 - **ALAC and WavPack** are lossless. ALAC lands in an M4A container (like AAC)
   and keeps cover art; WavPack keeps text tags but skips cover art.
 
+## Dolby formats & legal notice
+
+The plugin does not implement any Dolby codec itself. AC-3 and E-AC-3 are
+produced by invoking FFmpeg's open-source `ac3` / `eac3` encoders, which must
+be present on your system (they are on a stock Omarchy install).
+
+- **"Dolby", "Dolby Digital" and "Dolby Digital Plus" are trademarks of
+  Dolby Laboratories.** This plugin is not affiliated with, endorsed by, or
+  sponsored by Dolby Laboratories. The names are used only to identify the
+  audio formats.
+- **AC-3 (Dolby Digital)** core patents have largely expired, but **E-AC-3
+  (Dolby Digital Plus)** is a proprietary format whose patent status varies by
+  jurisdiction. Check applicable law in your country before using it.
+- **You are responsible for your own use.** The plugin only shells out to
+  ffmpeg and yt-dlp; it does not distribute any Dolby code or binaries.
+
 ## Settings
 
 The settings page writes plain values into this widget's inline entry in
