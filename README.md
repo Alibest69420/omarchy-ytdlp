@@ -118,7 +118,9 @@ plugin. It:
 - If a converted file would replace a file that already exists in the output
   folder, the download pauses with a "<name> already exists in the same
   directory" notice and the popup opens with **Continue** (replace the
-  existing files) and **Stop** (keep them) buttons. Nothing is replaced until
+  existing files) and **Stop** (keep them) buttons. Every conflicting file is
+  listed under the row (collapsible with the caret button), so you can see
+  exactly what would be replaced before choosing. Nothing is replaced until
   you choose; stopping keeps the reason visible on the job row.
 
 ## Spotify link bypass

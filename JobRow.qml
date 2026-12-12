@@ -10,6 +10,7 @@ Item {
 
   property var job: ({})
   property var panel: null
+  property bool conflictsExpanded: true
 
   readonly property color fg: panel ? panel.foreground : Commons.Color.foreground
   readonly property color dim: panel ? panel.dim : Qt.darker(Commons.Color.foreground, 1.5)
@@ -20,12 +21,29 @@ Item {
   readonly property bool showBar: active || job.status === "done"
   readonly property real ratio: Math.max(0, Math.min(1, (Number(job.progress) || 0) / 100))
 
-  implicitHeight: Style.space(58)
+  // The conflicting destination files, listed by file name under the row
+  // while the job waits for the user's decision.
+  readonly property var conflictFiles: {
+    var list = (job && job.conflicts) || []
+    var names = []
+    for (var i = 0; i < list.length; i++) names.push(String(list[i]).split("/").pop())
+    return names
+  }
+  readonly property bool showConflictList: job.status === "confirming"
+    && conflictsExpanded && conflictFiles.length > 0
+
+  implicitHeight: Style.space(58) + (showConflictList ? conflictList.implicitHeight + Style.space(2) : 0)
 
   RowLayout {
-    anchors.fill: parent
-    anchors.leftMargin: Style.space(4)
-    anchors.rightMargin: Style.space(4)
+    id: mainRow
+    anchors {
+      top: parent.top
+      left: parent.left
+      right: parent.right
+      leftMargin: Style.space(4)
+      rightMargin: Style.space(4)
+    }
+    height: Style.space(58)
     spacing: Style.space(8)
 
     Text {
@@ -86,6 +104,16 @@ Item {
       Layout.alignment: Qt.AlignVCenter
 
       PanelActionButton {
+        visible: root.job.status === "confirming" && root.conflictFiles.length > 0
+        iconText: root.conflictsExpanded ? "\uF0D7" : "\uF0DA"
+        tooltipText: root.conflictsExpanded ? "Hide conflicting files" : "Show conflicting files"
+        focusable: true
+        foreground: root.fg
+        fontFamily: root.fontFamily
+        onClicked: root.conflictsExpanded = !root.conflictsExpanded
+      }
+
+      PanelActionButton {
         visible: root.job.status === "confirming"
         iconText: "󰄬"
         tooltipText: "Continue (replace the existing files)"
@@ -137,6 +165,35 @@ Item {
         foreground: root.fg
         fontFamily: root.fontFamily
         onClicked: if (root.panel) root.panel.engine.cancel(root.job.id)
+      }
+    }
+  }
+
+  // Dropdown list of the conflicting files: expanded by default while the
+  // job waits, collapsible with the caret button in the row above.
+  Column {
+    id: conflictList
+    visible: root.showConflictList
+    anchors {
+      top: mainRow.bottom
+      topMargin: Style.space(2)
+      left: parent.left
+      leftMargin: Style.space(36)
+      right: parent.right
+      rightMargin: Style.space(4)
+    }
+    spacing: Style.space(2)
+
+    Repeater {
+      model: root.showConflictList ? root.conflictFiles : []
+      delegate: Text {
+        width: conflictList.width
+        text: String(modelData)
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
       }
     }
   }
