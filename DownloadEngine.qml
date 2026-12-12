@@ -31,6 +31,8 @@ Item {
   property int statJobId: -1
   property int metadataJobId: -1
   property int convertJobId: -1
+  property int probeJobId: -1
+  property int checkJobId: -1
   property bool _dirty: false
 
   readonly property string metadataHelper: {
@@ -41,6 +43,12 @@ Item {
 
   readonly property string convertHelper: {
     var raw = String(Qt.resolvedUrl("bin/convert-media.py"))
+    if (raw.indexOf("file://") === 0) raw = raw.slice(7)
+    try { return decodeURIComponent(raw) } catch (error) { return raw }
+  }
+
+  readonly property string checkHelper: {
+    var raw = String(Qt.resolvedUrl("bin/check-destinations.py"))
     if (raw.indexOf("file://") === 0) raw = raw.slice(7)
     try { return decodeURIComponent(raw) } catch (error) { return raw }
   }
@@ -154,6 +162,8 @@ Item {
         files: [],
         fileCount: 0,
         conflicts: [],
+        _stage: "",
+        _overwrite: false,
         _recordError: false,
         _pendingFile: "",
         _pendingInfo: "",
@@ -193,14 +203,77 @@ Item {
       return
     }
 
-    if (next.embedMetadata || next.embedThumbnail) {
+    startProbe(next)
+  }
+
+  // Before downloading, ask yt-dlp which files it would write (no download)
+  // and pause for the user if any of them already exist.
+  function startProbe(job) {
+    job.status = "starting"
+    job._stage = "download"
+    probeJobId = job.id
+    probeProc.command = buildCommand(job, true)
+    probeProc.running = true
+  }
+
+  // Destination paths the job will write, worked out from yt-dlp's reported
+  // filename with the final extension. Audio conversions also claim the WAV
+  // step they write first.
+  function plannedDestinations(text, format) {
+    var paths = []
+    var lines = String(text || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim()
+      if (line.indexOf("OMARCHY_DEST:") !== 0) continue
+      var name = markerValue(line, "OMARCHY_DEST:")
+      if (typeof name !== "string" || name === "" || name === "NA") continue
+      var base = name.replace(/\.[^.\/]+$/, "")
+      paths.push(base + "." + Formats.finalExt(format))
+      if (Formats.isAudio(format) && Formats.needsConversion(format))
+        paths.push(base + "." + Formats.extractFormat(format))
+    }
+    return paths
+  }
+
+  // The helper's report: the list of existing destination paths (empty when
+  // none exist), or null when the report is unusable.
+  function readDestinationReport(text) {
+    var raw = String(text || "").trim()
+    if (raw === "") return null
+    try {
+      var parsed = JSON.parse(raw)
+      if (!parsed || (parsed.status !== "clear" && parsed.status !== "conflict")) return null
+      if (!Array.isArray(parsed.conflicts)) return null
+      var list = []
+      for (var i = 0; i < parsed.conflicts.length; i++) {
+        var entry = parsed.conflicts[i]
+        var path = entry && entry.file
+        if (typeof path === "string" && path !== "") list.push(path)
+      }
+      return list
+    } catch (error) {
+      return null
+    }
+  }
+
+  function startDestinationCheck(job, paths) {
+    checkJobId = job.id
+    checkProc.payload = { paths: paths }
+    checkProc.command = ["python3", checkHelper]
+    checkProc.running = true
+  }
+
+  // Start the real download. Metadata and thumbnails go through a private
+  // tmpfs directory first.
+  function beginDownload(job) {
+    if (job.embedMetadata || job.embedThumbnail) {
       var base = Quickshell.env("XDG_RUNTIME_DIR") || "/dev/shm"
       privateDirProc.command = ["mktemp", "-d", base + "/ytdlp-private.XXXXXXXX"]
       privateDirProc.running = true
       return
     }
 
-    startProc(next)
+    startProc(job)
   }
 
   function startProc(job) {
@@ -210,8 +283,16 @@ Item {
     proc.running = true
   }
 
-  function buildCommand(job) {
-    var args = [
+  function buildCommand(job, probe) {
+    // The probe only asks yt-dlp for the destination filename (before_dl runs
+    // with --skip-download, without downloading) and writes nothing else.
+    var args = probe ? [
+      "yt-dlp",
+      "--no-colors",
+      "--no-warnings",
+      "--skip-download",
+      "--print", "before_dl:OMARCHY_DEST:%(filename)j"
+    ] : [
       "yt-dlp",
       "--newline",
       "--no-colors",
@@ -223,20 +304,22 @@ Item {
       "--progress-template",
       "download:OMARCHY_DL:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s"
     ]
-    if (job.embedMetadata)
+    if (!probe && job.embedMetadata)
       args.push("--print", "after_move:OMARCHY_INFO:%(infojson_filename)j")
+    // Continue after a conflict: replace the existing file instead of reusing it.
+    if (!probe && job._overwrite) args.push("--force-overwrites")
 
     args.push(job.playlists ? "--yes-playlist" : "--no-playlist")
     if (job.cookies && job.cookies !== "none") args.push("--cookies-from-browser", job.cookies)
     args.push("-P", expandPath(job.dir))
     args.push("-o", job.template || "%(title)s.%(ext)s")
 
-    if (job.embedMetadata) {
+    if (!probe && job.embedMetadata) {
       // The JSON and any thumbnail live only in the private tmpfs directory.
       args.push("--write-info-json")
       args.push("-P", "infojson:" + job.privateDir)
     }
-    if (job.embedThumbnail) {
+    if (!probe && job.embedThumbnail) {
       args.push("-P", "thumbnail:" + job.privateDir)
       args.push("-o", "thumbnail:%(id)s.%(ext)s")
     }
@@ -279,7 +362,7 @@ Item {
         else
           args.push("--audio-quality", String(job.quality))
       }
-      if (job.embedThumbnail) {
+      if (!probe && job.embedThumbnail) {
         // Opus and FLAC cover art is written with mutagen; MP3/M4A/ALAC use
         // ffmpeg. Formats without artwork support already have embedThumbnail
         // cleared at enqueue.
@@ -394,7 +477,7 @@ Item {
     return digits === "" ? "640" : digits
   }
 
-  function startConversion(job, mode) {
+  function startConversion(job) {
     var records
     if (job.manifest && job.manifest.length > 0) {
       records = job.manifest
@@ -415,7 +498,7 @@ Item {
       bitrate: effectiveBitrate(job),
       // "ask" reports an existing destination instead of replacing it; the
       // user's approval upgrades the run to "overwrite".
-      onConflict: mode === "overwrite" ? "overwrite" : "ask"
+      onConflict: job._overwrite ? "overwrite" : "ask"
     }
     convertProc.command = ["python3", convertHelper]
     convertProc.running = true
@@ -489,9 +572,9 @@ Item {
     return conflictMessage((job && job.conflicts) || [])
   }
 
-  // The user's decision on a paused conversion: continue replaces the
-  // existing files, stopping cancels the job (keeping the reason in the job's
-  // message) and leaves everything untouched.
+  // The user's decision on a paused job: continue replaces the existing files
+  // (the download or the conversion, whichever paused), stopping cancels the
+  // job (keeping the reason in its message) and leaves everything untouched.
   function resolveConflict(id, proceed) {
     var job = jobById(id)
     if (!job || job.status !== "confirming") return
@@ -499,7 +582,15 @@ Item {
       finishJob(job, "cancelled", conflictLabel(job))
       return
     }
-    startConversion(job, "overwrite")
+    job._overwrite = true
+    job.conflicts = []
+    if (job._stage === "download") {
+      job.status = "starting"
+      notifyNow()
+      beginDownload(job)
+      return
+    }
+    startConversion(job)
   }
 
   function lastError(text) {
@@ -633,7 +724,9 @@ Item {
     cancelRequested = true
     job.status = "cancelling"
     notifyNow()
-    if (privateDirProc.running) privateDirProc.running = false
+    if (probeProc.running) probeProc.running = false
+    else if (checkProc.running) checkProc.running = false
+    else if (privateDirProc.running) privateDirProc.running = false
     else if (proc.running) proc.running = false
     else if (convertProc.running) convertProc.running = false
     else if (metadataProc.running) metadataProc.running = false
@@ -658,6 +751,8 @@ Item {
     job.files = []
     job.fileCount = 0
     job.conflicts = []
+    job._stage = ""
+    job._overwrite = false
     job._recordError = false
     job._pendingFile = ""
     job._pendingInfo = ""
@@ -677,6 +772,84 @@ Item {
     }
     jobs = kept
     notifyNow()
+  }
+
+  // Lists the destination files yt-dlp would write, without downloading.
+  Process {
+    id: probeProc
+    command: []
+    stdout: StdioCollector {
+      id: probeOut
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: probeErr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.jobById(engine.probeJobId)
+      engine.probeJobId = -1
+      if (!job) {
+        engine.pump()
+        return
+      }
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode !== 0) {
+        engine.finishJob(job, "error", engine.lastError(probeErr.text) || ("yt-dlp exited with code " + exitCode))
+        return
+      }
+      var paths = engine.plannedDestinations(probeOut.text, job.format)
+      if (paths.length === 0) {
+        engine.beginDownload(job)
+        return
+      }
+      engine.startDestinationCheck(job, paths)
+    }
+  }
+
+  // Checks the planned destinations. Any existing file pauses the job for the
+  // user's decision; otherwise the download starts.
+  Process {
+    id: checkProc
+    property var payload: ({})
+    command: ["python3", checkHelper]
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(checkProc.payload) + "\n")
+    stdout: StdioCollector {
+      id: checkOut
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.jobById(engine.checkJobId)
+      engine.checkJobId = -1
+      if (!job) {
+        engine.pump()
+        return
+      }
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      var conflicts = exitCode === 0 ? engine.readDestinationReport(checkOut.text) : null
+      if (conflicts === null) {
+        engine.finishJob(job, "error", "Could not check the destination files")
+        return
+      }
+      if (conflicts.length > 0) {
+        job.status = "confirming"
+        job._stage = "download"
+        job.conflicts = conflicts
+        engine.notifyNow()
+        engine.attention()
+        return
+      }
+      engine.beginDownload(job)
+    }
   }
 
   // Create an unpredictable, mode-0700 tmpfs directory for metadata. mktemp
@@ -791,6 +964,7 @@ Item {
         // Pause the job (it stays the active job, so the queue waits) and ask
         // the shell to show the choice to the user.
         job.status = "confirming"
+        job._stage = "convert"
         job.conflicts = conflicts
         engine.notifyNow()
         engine.attention()

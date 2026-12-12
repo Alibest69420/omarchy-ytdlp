@@ -94,6 +94,15 @@ function extractFormat(format) {
   return format
 }
 
+// The extension of the file a finished job leaves behind. yt-dlp reports the
+// source extension for audio extraction, so the destination is rebuilt with
+// this one. ALAC is an M4A container; AV1 and VP9 are written as MKV.
+function finalExt(format) {
+  if (format === "alac") return "m4a"
+  if (format === "av1" || format === "vp9") return "mkv"
+  return format
+}
+
 // True when the download needs the plugin-side ffmpeg conversion step after
 // yt-dlp finishes.
 function needsConversion(format) {
