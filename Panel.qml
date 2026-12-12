@@ -150,7 +150,8 @@ Panel {
 
   function tooltipText() {
     if (!toolsOk) return "yt-dlp and ffmpeg are required"
-    if (engine.needsConfirmation) return "A file already exists\nOpen to continue or stop"
+    if (engine.needsConfirmation)
+      return engine.conflictLabel(engine.currentJob) + "\nOpen to continue or stop"
     var job = engine.currentJob
     if (job) {
       return "Downloading " + Math.round(engine.progress) + "%\n" + (job.title || job.url)

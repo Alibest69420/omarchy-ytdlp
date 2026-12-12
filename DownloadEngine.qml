@@ -471,13 +471,22 @@ Item {
     }
   }
 
+  // The conflict reason naming the existing file(s); `list` holds the full
+  // paths of the refused destinations. Only the file name is shown, never
+  // the directory (the row already knows where the job is writing).
+  function conflictMessage(list) {
+    list = list || []
+    if (list.length === 0) return "This file already exists in the same directory"
+    var name = String(list[0]).split("/").pop()
+    if (list.length === 1) return name + " already exists in the same directory"
+    return name + " and " + (list.length - 1) + " more already exist in the same directory"
+  }
+
   // The reason shown while a conversion waits for the user's decision, when
   // the user stops instead of continuing, and when a conversion is refused
   // because the destination exists.
   function conflictLabel(job) {
-    var list = (job && job.conflicts) || []
-    if (list.length > 1) return "These files already exist in the same directory"
-    return "This file already exists in the same directory"
+    return conflictMessage((job && job.conflicts) || [])
   }
 
   // The user's decision on a paused conversion: continue replaces the
@@ -789,11 +798,13 @@ Item {
       }
       if (exitCode !== 0) {
         // A destination that appeared while the helper was running is refused
-        // with "destination exists" on stderr; report that reason instead of
-        // a generic conversion failure.
+        // with "destination exists" on stderr; the helper names the refused
+        // files in its conflict report, so show that reason instead of a
+        // generic conversion failure.
         var convertStderr = String(convertErr.text || "")
         if (convertStderr.indexOf("destination exists") >= 0) {
-          engine.finishJob(job, "error", engine.conflictLabel(job))
+          var raced = engine.readConvertConflicts(convertOut.text)
+          engine.finishJob(job, "error", engine.conflictMessage(raced))
           return
         }
         engine.finishJob(job, "error", "Could not convert to " + Formats.shortLabel(job.format))

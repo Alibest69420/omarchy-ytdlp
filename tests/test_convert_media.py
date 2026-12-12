@@ -255,11 +255,16 @@ class ConvertMediaTests(unittest.TestCase):
         try:
             code = mod.main()
             captured = sys.stderr.getvalue()
+            report = json.loads(sys.stdout.getvalue())
         finally:
             sys.stdin, sys.stdout, sys.stderr = stdin, stdout, stderr
 
         self.assertEqual(code, 1)
         self.assertIn("destination exists", captured)
+        # The conflict report names the refused file so the caller can show
+        # "<name> already exists in the same directory".
+        self.assertEqual(report.get("status"), "conflict")
+        self.assertEqual(Path(report["conflicts"][0]["file"]).name, "track.ac3")
         self.assertTrue(media.exists())
 
     def test_unknown_target_rejected(self) -> None:

@@ -116,7 +116,7 @@ plugin. It:
   shortlink) and it is resolved to YouTube search matches and downloaded at
   the same format/quality/folder.
 - If a converted file would replace a file that already exists in the output
-  folder, the download pauses with a "This file already exists in the same
+  folder, the download pauses with a "<name> already exists in the same
   directory" notice and the popup opens with **Continue** (replace the
   existing files) and **Stop** (keep them) buttons. Nothing is replaced until
   you choose; stopping keeps the reason visible on the job row.

@@ -28,7 +28,8 @@ and the helper exits with code 3 so the caller can ask the user. Exit codes:
 0 success, 1 a record failed, 2 invalid manifest, 3 destination conflict.
 A destination that appears while the helper is running (after the pre-scan)
 is refused rather than replaced: the record fails with "destination exists"
-on stderr so the caller can report the reason.
+on stderr, and the refused destinations are printed as a conflict report on
+stdout (exit 1) so the caller can name the file.
 
 Security matches bin/embed-metadata.py: each file must resolve inside
 `outdir`, be a regular file with one hard link and no symlinks in its path.
@@ -191,10 +192,12 @@ def main() -> int:
             return CONFLICT_EXIT
 
     converted_records: list[dict] = []
+    race_conflicts: list[Path] = []
     failures = 0
     for record in records:
         temp: Path | None = None
         source: Path | None = None
+        final: Path | None = None
         try:
             if not isinstance(record, dict):
                 raise ValueError("invalid record")
@@ -231,6 +234,8 @@ def main() -> int:
             converted_records.append({"file": str(final), "info": info})
         except DestinationExists:
             log("destination exists")
+            if final is not None:
+                race_conflicts.append(final)
             failures += 1
         except Exception:
             # Never include a path in this diagnostic.
@@ -243,6 +248,15 @@ def main() -> int:
                 except FileNotFoundError:
                     pass
 
+    if race_conflicts:
+        # Name the refused destinations so the caller can show which file
+        # already exists; exit stays 1 because other records may have failed
+        # for unrelated reasons.
+        print(json.dumps({
+            "status": "conflict",
+            "conflicts": [{"file": str(path)} for path in race_conflicts],
+        }))
+        return 1
     print(json.dumps({"records": converted_records}))
     return 1 if failures else 0
 
