@@ -123,7 +123,8 @@ Panel {
       return "Done" + (size !== "" ? " · " + size : "") + " · " + format
     }
     if (job.status === "cancelling") return "Cancelling…"
-    if (job.status === "cancelled") return "Cancelled · " + format
+    if (job.status === "cancelled")
+      return job.error ? job.error + " · " + format : "Cancelled · " + format
     if (job.status === "error") return job.error || "Download failed"
     return format
   }

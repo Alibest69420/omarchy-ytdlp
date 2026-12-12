@@ -26,6 +26,9 @@ conflicts are printed as
 
 and the helper exits with code 3 so the caller can ask the user. Exit codes:
 0 success, 1 a record failed, 2 invalid manifest, 3 destination conflict.
+A destination that appears while the helper is running (after the pre-scan)
+is refused rather than replaced: the record fails with "destination exists"
+on stderr so the caller can report the reason.
 
 Security matches bin/embed-metadata.py: each file must resolve inside
 `outdir`, be a regular file with one hard link and no symlinks in its path.
@@ -60,6 +63,10 @@ def destination_for(source: Path, ext: str) -> Path:
 def occupied(path: Path) -> bool:
     # lexists: even a dangling symlink at the destination counts as taken.
     return os.path.lexists(path)
+
+
+class DestinationExists(Exception):
+    """The destination appeared after the pre-scan; never replace it."""
 
 
 def log(message: str) -> None:
@@ -202,7 +209,7 @@ def main() -> int:
             if on_conflict == "ask" and final != source and occupied(final):
                 # The destination appeared after the pre-scan; never replace a
                 # file without the caller's approval.
-                raise RuntimeError("destination exists")
+                raise DestinationExists
             temp = final.parent / f".{final.stem}.conv-{secrets.token_hex(6)}{final.suffix}"
 
             result = subprocess.run(
@@ -213,11 +220,18 @@ def main() -> int:
             )
             if result.returncode != 0:
                 raise RuntimeError("ffmpeg could not convert the file")
+            if on_conflict == "ask" and final != source and occupied(final):
+                # Re-check after the encode: the destination may have appeared
+                # while ffmpeg was running.
+                raise DestinationExists
             os.replace(temp, final)
             temp = None
             if final != source:
                 os.remove(source)
             converted_records.append({"file": str(final), "info": info})
+        except DestinationExists:
+            log("destination exists")
+            failures += 1
         except Exception:
             # Never include a path in this diagnostic.
             log("refused or failed a media conversion")

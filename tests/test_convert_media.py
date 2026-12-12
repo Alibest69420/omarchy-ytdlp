@@ -6,6 +6,8 @@ Run from the plugin root:
 """
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
 import shutil
 import subprocess
@@ -16,6 +18,13 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parents[1]
 HELPER = PLUGIN / "bin" / "convert-media.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("convert_media", str(HELPER))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def make_wav(path: Path) -> None:
@@ -220,6 +229,38 @@ class ConvertMediaTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         final = Path(json.loads(result.stdout)["records"][0]["file"])
         self.assertEqual(codec_of(final, "v:0"), "av1")
+
+    def test_destination_appearing_mid_run_is_declared(self) -> None:
+        # Simulate the race the pre-scan cannot see: the destination is free
+        # while scanning and taken by the time the file would be replaced.
+        # The record must fail with the explicit "destination exists" reason
+        # instead of a generic conversion error.
+        media = self.outdir / "track.wav"
+        make_wav(media)
+        mod = load_module()
+        calls = {"seen": 0}
+
+        def fake_occupied(path):
+            calls["seen"] += 1
+            return calls["seen"] > 1
+
+        mod.occupied = fake_occupied
+
+        payload = json.dumps(self.payload(
+            [{"file": str(media), "info": ""}], "ac3", "384")) + "\n"
+        stdin, stdout, stderr = sys.stdin, sys.stdout, sys.stderr
+        sys.stdin = io.StringIO(payload)
+        sys.stdout = io.StringIO()
+        sys.stderr = io.StringIO()
+        try:
+            code = mod.main()
+            captured = sys.stderr.getvalue()
+        finally:
+            sys.stdin, sys.stdout, sys.stderr = stdin, stdout, stderr
+
+        self.assertEqual(code, 1)
+        self.assertIn("destination exists", captured)
+        self.assertTrue(media.exists())
 
     def test_unknown_target_rejected(self) -> None:
         media = self.outdir / "track.wav"

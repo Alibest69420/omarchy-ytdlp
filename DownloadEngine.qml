@@ -471,20 +471,23 @@ Item {
     }
   }
 
+  // The reason shown while a conversion waits for the user's decision, when
+  // the user stops instead of continuing, and when a conversion is refused
+  // because the destination exists.
   function conflictLabel(job) {
     var list = (job && job.conflicts) || []
-    if (list.length === 0) return "File already exists"
-    if (list.length === 1) return String(list[0]).split("/").pop() + " already exists"
-    return list.length + " files already exist"
+    if (list.length > 1) return "These files already exist in the same directory"
+    return "This file already exists in the same directory"
   }
 
   // The user's decision on a paused conversion: continue replaces the
-  // existing files, stopping cancels the job and leaves everything untouched.
+  // existing files, stopping cancels the job (keeping the reason in the job's
+  // message) and leaves everything untouched.
   function resolveConflict(id, proceed) {
     var job = jobById(id)
     if (!job || job.status !== "confirming") return
     if (!proceed) {
-      finishJob(job, "cancelled", "")
+      finishJob(job, "cancelled", conflictLabel(job))
       return
     }
     startConversion(job, "overwrite")
@@ -771,7 +774,9 @@ Item {
       if (exitCode === 3) {
         var conflicts = engine.readConvertConflicts(convertOut.text)
         if (!conflicts) {
-          engine.finishJob(job, "error", "Could not convert to " + Formats.shortLabel(job.format))
+          // Exit code 3 always means a destination conflict, so the reason is
+          // known even when the report itself is unusable.
+          engine.finishJob(job, "error", engine.conflictLabel(job))
           return
         }
         // Pause the job (it stays the active job, so the queue waits) and ask
@@ -783,6 +788,14 @@ Item {
         return
       }
       if (exitCode !== 0) {
+        // A destination that appeared while the helper was running is refused
+        // with "destination exists" on stderr; report that reason instead of
+        // a generic conversion failure.
+        var convertStderr = String(convertErr.text || "")
+        if (convertStderr.indexOf("destination exists") >= 0) {
+          engine.finishJob(job, "error", engine.conflictLabel(job))
+          return
+        }
         engine.finishJob(job, "error", "Could not convert to " + Formats.shortLabel(job.format))
         return
       }
