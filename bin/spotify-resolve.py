@@ -9,7 +9,9 @@ For each Spotify link it fetches the server-rendered embed page
 (https://open.spotify.com/embed/<kind>/<id>), reads the __NEXT_DATA__ JSON, and
 turns every track into a `ytsearch1:<artist> - <title>` query. Non-Spotify
 URLs are passed through unchanged, so a mixed paste works too. Albums and
-playlists expand to one query per track (Spotify's embed caps the list at 50).
+playlists expand to one query per track (Spotify's embed caps the list at 50,
+and the cap is enforced here as well). Responses are read with a hard byte
+limit so a hostile or broken server cannot exhaust memory.
 
 Prints one JSON line on stdout:
 
@@ -31,17 +33,34 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 
 KINDS = ("track", "album", "playlist")
 
+# Spotify's embed page is a few hundred kilobytes; anything larger is not a
+# page this resolver can use. The bounded read keeps a hostile or broken
+# response from being buffered whole in memory.
+MAX_BYTES = 4 * 1024 * 1024
+# Spotify's own embed caps albums and playlists at 50 tracks; enforce the cap
+# here so a tampered response cannot expand without bound.
+MAX_TRACKS = 50
+
 
 def log(message: str) -> None:
     print(f"spotify-resolve: {message}", file=sys.stderr)
 
 
 def fetch(url: str) -> tuple[str, str]:
-    """Return (html text, final url). urllib follows redirects."""
+    """Return (html text, final url). urllib follows redirects.
+
+    Reads at most MAX_BYTES; an oversized response is rejected instead of
+    being buffered whole."""
     request = urllib.request.Request(
         url, headers={"User-Agent": UA, "Accept-Language": "en"})
     with urllib.request.urlopen(request, timeout=20) as response:
-        return response.read().decode("utf-8", "replace"), response.geturl()
+        declared = response.headers.get("Content-Length")
+        if declared is not None and str(declared).isdigit() and int(declared) > MAX_BYTES:
+            raise ValueError("response too large")
+        data = response.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("response too large")
+        return data.decode("utf-8", "replace"), response.geturl()
 
 
 def is_spotify(url: str) -> bool:
@@ -117,9 +136,11 @@ def queries_for(kind: str, entity_id: str) -> list[str]:
         query = query_for(title, artists)
         return [query] if query else []
 
-    tracks = entity.get("trackList") or []
+    tracks = entity.get("trackList")
+    if not isinstance(tracks, list):
+        tracks = []
     queries = []
-    for track in tracks:
+    for track in tracks[:MAX_TRACKS]:
         if not isinstance(track, dict):
             continue
         query = query_for(track.get("title") or "", track.get("subtitle") or "")

@@ -115,6 +115,10 @@ plugin. It:
 - Paste a Spotify `track`, `album` or `playlist` link (or a `spotify.link`
   shortlink) and it is resolved to YouTube search matches and downloaded at
   the same format/quality/folder.
+- If a converted file would replace a file that already exists in the output
+  folder, the download pauses and the popup opens with **Continue** (replace
+  the existing files) and **Stop** (keep them) buttons. Nothing is replaced
+  until you choose.
 
 ## Spotify link bypass
 
@@ -127,7 +131,10 @@ unchanged.
 
 - A **track** becomes one download (the top YouTube match).
 - An **album or playlist** becomes one download per track. Spotify's embed
-  limits the list to 50 tracks, which also caps how much is queued at once.
+  limits the list to 50 tracks, which also caps how much is queued at once;
+  the resolver enforces the same 50-track cap itself.
+- Embed responses are read with a hard 4 MiB byte limit, so a broken or
+  hostile response cannot exhaust memory.
 - The match is YouTube's best result for the search, so a rare track may
   surface a cover, lyric video or live version. There is no way to force the
   exact release through this route.
@@ -275,10 +282,11 @@ tests/             Regression tests for path confinement and link rejection
 install.sh         Installer wrapper with bar placement prompt
 Card.qml           Download popup
 GroupedDropdown.qml Format picker with "Video" / "Audio" sections
-JobRow.qml         One queue row
+JobRow.qml         One queue row (including the Continue/Stop conflict prompt)
 Settings.qml       Settings page
 SettingsToggle.qml Small labeled switch used by settings
 Formats.js         Format/quality catalogue and display helpers
+.qmllint.ini       Shared qmllint settings (mirrors omarchy-shell's)
 ```
 
 ## License

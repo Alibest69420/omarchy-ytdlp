@@ -69,13 +69,17 @@ class ConvertMediaTests(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.top, ignore_errors=True)
 
-    def payload(self, records: list[dict], target: str, bitrate: str | None = None) -> dict:
-        return {
+    def payload(self, records: list[dict], target: str, bitrate: str | None = None,
+                on_conflict: str | None = None) -> dict:
+        payload = {
             "outdir": str(self.outdir),
             "records": records,
             "target": target,
             "bitrate": "" if bitrate is None else bitrate,
         }
+        if on_conflict is not None:
+            payload["onConflict"] = on_conflict
+        return payload
 
     def run_helper(self, payload: dict) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -170,6 +174,52 @@ class ConvertMediaTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(decoy.read_bytes(), before)
         self.assertTrue(decoy.exists())
+
+    def test_existing_destination_reports_conflict(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+        existing = self.outdir / "track.ac3"
+        existing.write_bytes(b"previous conversion")
+
+        result = self.run_helper(self.payload(
+            [{"file": str(media), "info": ""}], "ac3", "384"))
+
+        # Exit code 3 asks the caller to decide; nothing may be touched.
+        self.assertEqual(result.returncode, 3, result.stderr)
+        parsed = json.loads(result.stdout)
+        self.assertEqual(parsed.get("status"), "conflict")
+        conflicts = parsed.get("conflicts", [])
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(Path(conflicts[0]["file"]).name, "track.ac3")
+        self.assertEqual(existing.read_bytes(), b"previous conversion")
+        self.assertTrue(media.exists())
+
+    def test_overwrite_mode_replaces_existing_destination(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+        existing = self.outdir / "track.ac3"
+        existing.write_bytes(b"previous conversion")
+
+        result = self.run_helper(self.payload(
+            [{"file": str(media), "info": ""}], "ac3", "384",
+            on_conflict="overwrite"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(existing.read_bytes(), b"previous conversion")
+        self.assertEqual(codec_of(existing, "a:0"), "ac3")
+        self.assertFalse(media.exists())
+
+    def test_in_place_conversion_is_not_a_conflict(self) -> None:
+        # AV1 targets the .mkv extension, so the destination is the source
+        # itself; converting it in place must not ask for confirmation.
+        media = self.outdir / "clip.mkv"
+        make_mkv(media)
+
+        result = self.run_helper(self.payload([{"file": str(media), "info": ""}], "av1"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        final = Path(json.loads(result.stdout)["records"][0]["file"])
+        self.assertEqual(codec_of(final, "v:0"), "av1")
 
     def test_unknown_target_rejected(self) -> None:
         media = self.outdir / "track.wav"

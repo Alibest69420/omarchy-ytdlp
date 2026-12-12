@@ -86,6 +86,27 @@ Item {
       Layout.alignment: Qt.AlignVCenter
 
       PanelActionButton {
+        visible: root.job.status === "confirming"
+        iconText: "󰄬"
+        tooltipText: "Continue (replace the existing files)"
+        focusable: true
+        foreground: root.fg
+        fontFamily: root.fontFamily
+        onClicked: if (root.panel) root.panel.engine.resolveConflict(root.job.id, true)
+      }
+
+      PanelActionButton {
+        visible: root.job.status === "confirming"
+        iconText: "󰅖"
+        tooltipText: "Stop (keep the existing files)"
+        focusable: true
+        hoverColor: root.urgent
+        foreground: root.fg
+        fontFamily: root.fontFamily
+        onClicked: if (root.panel) root.panel.engine.resolveConflict(root.job.id, false)
+      }
+
+      PanelActionButton {
         visible: root.job.status === "done"
         iconText: "󰉋"
         tooltipText: "Open folder"

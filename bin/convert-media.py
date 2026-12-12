@@ -17,6 +17,16 @@ format is handled by yt-dlp itself. The helper converts each allow-listed
 file, renames the result into place, removes the intermediate, and prints the
 converted records on stdout so bin/embed-metadata.py tags the final files.
 
+The manifest may carry "onConflict": "ask" (the default) or "overwrite". In
+"ask" mode the destinations are checked before anything is converted: if a
+converted file would replace an existing file, nothing is converted, the
+conflicts are printed as
+
+    {"status": "conflict", "conflicts": [{"file": "/home/user/Music/x.ac3"}]}
+
+and the helper exits with code 3 so the caller can ask the user. Exit codes:
+0 success, 1 a record failed, 2 invalid manifest, 3 destination conflict.
+
 Security matches bin/embed-metadata.py: each file must resolve inside
 `outdir`, be a regular file with one hard link and no symlinks in its path.
 Codec flags are fixed strings; titles and remote IDs never enter a child
@@ -39,6 +49,17 @@ TARGETS = {
     "av1": {"ext": ".mkv", "audio": False},
     "vp9": {"ext": ".mkv", "audio": False},
 }
+
+CONFLICT_EXIT = 3
+
+
+def destination_for(source: Path, ext: str) -> Path:
+    return source if source.suffix.lower() == ext else source.with_suffix(ext)
+
+
+def occupied(path: Path) -> bool:
+    # lexists: even a dangling symlink at the destination counts as taken.
+    return os.path.lexists(path)
 
 
 def log(message: str) -> None:
@@ -121,6 +142,9 @@ def main() -> int:
                 raise ValueError("invalid bitrate")
         else:
             bitrate = ""
+        on_conflict = payload.get("onConflict", "ask")
+        if on_conflict not in ("ask", "overwrite"):
+            raise ValueError("invalid onConflict")
         out_lexical = absolute(payload.get("outdir"), "outdir")
         records = payload.get("records")
         if not isinstance(records, list) or not records:
@@ -138,6 +162,27 @@ def main() -> int:
         log("output directory is missing")
         return 1
 
+    if on_conflict == "ask":
+        conflicts: list[Path] = []
+        for record in records:
+            try:
+                if not isinstance(record, dict):
+                    continue
+                scan_source = safe_file(record.get("file"), out_lexical, out_resolved, "file")
+                scan_final = destination_for(scan_source, TARGETS[target]["ext"])
+                if scan_final != scan_source and occupied(scan_final):
+                    conflicts.append(scan_final)
+            except Exception:
+                # Invalid records are reported by the conversion pass.
+                continue
+        if conflicts:
+            # Convert nothing until the caller's user has decided.
+            print(json.dumps({
+                "status": "conflict",
+                "conflicts": [{"file": str(path)} for path in conflicts],
+            }))
+            return CONFLICT_EXIT
+
     converted_records: list[dict] = []
     failures = 0
     for record in records:
@@ -153,7 +198,11 @@ def main() -> int:
 
             specification = TARGETS[target]
             ext = specification["ext"]
-            final = source if source.suffix.lower() == ext else source.with_suffix(ext)
+            final = destination_for(source, ext)
+            if on_conflict == "ask" and final != source and occupied(final):
+                # The destination appeared after the pre-scan; never replace a
+                # file without the caller's approval.
+                raise RuntimeError("destination exists")
             temp = final.parent / f".{final.stem}.conv-{secrets.token_hex(6)}{final.suffix}"
 
             result = subprocess.run(

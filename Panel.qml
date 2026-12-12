@@ -42,6 +42,7 @@ Panel {
 
   readonly property var engine: downloadEngine
   readonly property string barText: {
+    if (engine.needsConfirmation) return "󰀦"
     if (engine.currentJob) {
       var percent = Math.round(engine.progress)
       if (bar && bar.vertical) return "󰇚"
@@ -115,6 +116,8 @@ Panel {
       return line + " · " + format
     }
     if (job.status === "processing") return "Finishing · " + format
+    if (job.status === "confirming")
+      return engine.conflictLabel(job) + " · Continue or Stop"
     if (job.status === "done") {
       var size = Formats.bytes(job.total)
       return "Done" + (size !== "" ? " · " + size : "") + " · " + format
@@ -128,6 +131,7 @@ Panel {
   function statusColor(job) {
     if (!job) return dim
     if (job.status === "error") return urgent
+    if (job.status === "confirming") return urgent
     if (job.status === "done") return accent
     return dim
   }
@@ -136,6 +140,7 @@ Panel {
     if (!job) return "󰇚"
     if (job.status === "done") return "󰄬"
     if (job.status === "error") return "󰅚"
+    if (job.status === "confirming") return "󰀦"
     if (job.status === "cancelled") return "󰅖"
     if (job.status === "processing") return "󰔄"
     if (job.status === "queued") return "󰇚"
@@ -144,6 +149,7 @@ Panel {
 
   function tooltipText() {
     if (!toolsOk) return "yt-dlp and ffmpeg are required"
+    if (engine.needsConfirmation) return "A file already exists\nOpen to continue or stop"
     var job = engine.currentJob
     if (job) {
       return "Downloading " + Math.round(engine.progress) + "%\n" + (job.title || job.url)
@@ -252,6 +258,11 @@ Panel {
         "Open the panel for details."
       ]
       Quickshell.execDetached(args)
+    }
+    // A download paused on an existing destination file needs a decision, so
+    // surface the popup where the Continue/Stop buttons live.
+    function onAttention() {
+      if (!root.opened) root.open()
     }
   }
 

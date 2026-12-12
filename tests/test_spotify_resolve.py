@@ -133,6 +133,68 @@ class SpotifyResolveTests(unittest.TestCase):
 
         self.assertEqual(result, ["https://www.youtube.com/watch?v=ok"])
 
+    def test_playlist_expansion_is_capped(self) -> None:
+        mod = load_module()
+        tracks = [(f"Title {i}", f"Artist {i}") for i in range(60)]
+        mod.fetch = lambda url: (embed_html(playlist_entity(tracks)), url)
+
+        result = mod.queries_for("playlist", "id")
+
+        self.assertEqual(len(result), mod.MAX_TRACKS)
+
+    def test_fetch_rejects_declared_oversized_response(self) -> None:
+        mod = load_module()
+
+        class Response:
+            headers = {"Content-Length": str(10 * 1024 * 1024)}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                raise AssertionError("an oversized response must not be read")
+
+            def geturl(self):
+                return "https://open.spotify.com/embed/track/x"
+
+        original = mod.urllib.request.urlopen
+        try:
+            mod.urllib.request.urlopen = lambda *args, **kwargs: Response()
+            with self.assertRaises(ValueError):
+                mod.fetch("https://open.spotify.com/embed/track/x")
+        finally:
+            mod.urllib.request.urlopen = original
+
+    def test_fetch_caps_response_without_length(self) -> None:
+        mod = load_module()
+
+        class Response:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                # Simulate a server that streams far past the byte limit.
+                return b"x" * max(size, 0)
+
+            def geturl(self):
+                return "https://open.spotify.com/embed/track/x"
+
+        original = mod.urllib.request.urlopen
+        try:
+            mod.urllib.request.urlopen = lambda *args, **kwargs: Response()
+            with self.assertRaises(ValueError):
+                mod.fetch("https://open.spotify.com/embed/track/x")
+        finally:
+            mod.urllib.request.urlopen = original
+
 
 if __name__ == "__main__":
     unittest.main()

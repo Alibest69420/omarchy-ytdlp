@@ -48,6 +48,9 @@ Item {
   signal changed()
   signal finished(var job)
   signal started(var job)
+  // Emitted when a job pauses on an existing destination file and needs the
+  // user's decision (continue or stop).
+  signal attention()
 
   readonly property var currentJob: jobById(activeJobId)
   readonly property bool busy: activeJobId >= 0
@@ -56,6 +59,7 @@ Item {
   readonly property int doneCount: countStatus("done")
   readonly property int errorCount: countStatus("error")
   readonly property int finishedCount: doneCount + errorCount + countStatus("cancelled")
+  readonly property bool needsConfirmation: countStatus("confirming") > 0
 
   readonly property var options: ({
     playlists: setting("playlists", false),
@@ -149,6 +153,7 @@ Item {
         manifest: [],
         files: [],
         fileCount: 0,
+        conflicts: [],
         _recordError: false,
         _pendingFile: "",
         _pendingInfo: "",
@@ -389,7 +394,7 @@ Item {
     return digits === "" ? "640" : digits
   }
 
-  function startConversion(job) {
+  function startConversion(job, mode) {
     var records
     if (job.manifest && job.manifest.length > 0) {
       records = job.manifest
@@ -400,13 +405,17 @@ Item {
       return
     }
     job.status = "processing"
+    job.conflicts = []
     notifyNow()
     convertJobId = job.id
     convertProc.payload = {
       outdir: expandPath(job.dir),
       records: records,
       target: job.format,
-      bitrate: effectiveBitrate(job)
+      bitrate: effectiveBitrate(job),
+      // "ask" reports an existing destination instead of replacing it; the
+      // user's approval upgrades the run to "overwrite".
+      onConflict: mode === "overwrite" ? "overwrite" : "ask"
     }
     convertProc.command = ["python3", convertHelper]
     convertProc.running = true
@@ -440,6 +449,45 @@ Item {
     } catch (error) {
       return null
     }
+  }
+
+  // Parse the conflict report of an "ask" conversion run: the full paths of
+  // the existing destination files, or null when the report is unusable.
+  function readConvertConflicts(text) {
+    var raw = String(text || "").trim()
+    if (raw === "") return null
+    try {
+      var parsed = JSON.parse(raw)
+      if (!parsed || parsed.status !== "conflict" || !Array.isArray(parsed.conflicts)) return null
+      var list = []
+      for (var i = 0; i < parsed.conflicts.length; i++) {
+        var entry = parsed.conflicts[i]
+        var path = typeof entry === "string" ? entry : (entry && entry.file)
+        if (typeof path === "string" && path !== "") list.push(path)
+      }
+      return list.length > 0 ? list : null
+    } catch (error) {
+      return null
+    }
+  }
+
+  function conflictLabel(job) {
+    var list = (job && job.conflicts) || []
+    if (list.length === 0) return "File already exists"
+    if (list.length === 1) return String(list[0]).split("/").pop() + " already exists"
+    return list.length + " files already exist"
+  }
+
+  // The user's decision on a paused conversion: continue replaces the
+  // existing files, stopping cancels the job and leaves everything untouched.
+  function resolveConflict(id, proceed) {
+    var job = jobById(id)
+    if (!job || job.status !== "confirming") return
+    if (!proceed) {
+      finishJob(job, "cancelled", "")
+      return
+    }
+    startConversion(job, "overwrite")
   }
 
   function lastError(text) {
@@ -483,6 +531,7 @@ Item {
 
     job.status = status
     job.error = message || ""
+    job.conflicts = []
     job.speed = 0
     job.eta = -1
 
@@ -596,6 +645,7 @@ Item {
     job.manifest = []
     job.files = []
     job.fileCount = 0
+    job.conflicts = []
     job._recordError = false
     job._pendingFile = ""
     job._pendingInfo = ""
@@ -689,7 +739,9 @@ Item {
   // Private ffmpeg conversion for codecs yt-dlp cannot produce (AC-3, E-AC-3,
   // WavPack, AV1 and VP9). The helper renames each result into place, removes
   // the intermediate, and returns the final file paths so the metadata helper
-  // sees the converted files.
+  // sees the converted files. When a destination file already exists the run
+  // stops with exit code 3 and the job waits in "confirming" for the user's
+  // decision (resolveConflict).
   Process {
     id: convertProc
     property var payload: ({})
@@ -714,6 +766,20 @@ Item {
       if (engine.cancelRequested || job.status === "cancelling") {
         engine.cancelRequested = false
         engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode === 3) {
+        var conflicts = engine.readConvertConflicts(convertOut.text)
+        if (!conflicts) {
+          engine.finishJob(job, "error", "Could not convert to " + Formats.shortLabel(job.format))
+          return
+        }
+        // Pause the job (it stays the active job, so the queue waits) and ask
+        // the shell to show the choice to the user.
+        job.status = "confirming"
+        job.conflicts = conflicts
+        engine.notifyNow()
+        engine.attention()
         return
       }
       if (exitCode !== 0) {
