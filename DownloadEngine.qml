@@ -224,8 +224,8 @@ Item {
     var lines = String(text || "").split("\n")
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim()
-      if (line.indexOf("OMARCHY_DEST:") !== 0) continue
-      var name = markerValue(line, "OMARCHY_DEST:")
+      if (line.indexOf("YTDLP_DEST:") !== 0) continue
+      var name = markerValue(line, "YTDLP_DEST:")
       if (typeof name !== "string" || name === "" || name === "NA") continue
       var base = name.replace(/\.[^.\/]+$/, "")
       paths.push(base + "." + Formats.finalExt(format))
@@ -291,7 +291,7 @@ Item {
       "--no-colors",
       "--no-warnings",
       "--skip-download",
-      "--print", "before_dl:OMARCHY_DEST:%(filename)j"
+      "--print", "before_dl:YTDLP_DEST:%(filename)j"
     ] : [
       "yt-dlp",
       "--newline",
@@ -299,13 +299,13 @@ Item {
       "--progress",
       "--progress-delta", "1",
       "--no-simulate",
-      "--print", "before_dl:OMARCHY_TITLE:%(title)j",
-      "--print", "after_move:OMARCHY_FILE:%(filepath)j",
+      "--print", "before_dl:YTDLP_TITLE:%(title)j",
+      "--print", "after_move:YTDLP_FILE:%(filepath)j",
       "--progress-template",
-      "download:OMARCHY_DL:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s"
+      "download:YTDLP_DL:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s"
     ]
     if (!probe && job.embedMetadata)
-      args.push("--print", "after_move:OMARCHY_INFO:%(infojson_filename)j")
+      args.push("--print", "after_move:YTDLP_INFO:%(infojson_filename)j")
     // Continue after a conflict: replace the existing file instead of reusing it.
     if (!probe && job._overwrite) args.push("--force-overwrites")
 
@@ -386,15 +386,15 @@ Item {
     var text = String(line || "").trim()
     if (text === "") return
 
-    if (text.indexOf("OMARCHY_TITLE:") === 0) {
-      var title = markerValue(text, "OMARCHY_TITLE:")
+    if (text.indexOf("YTDLP_TITLE:") === 0) {
+      var title = markerValue(text, "YTDLP_TITLE:")
       if (typeof title === "string" && title !== "" && title !== "NA") job.title = title
       notifySoon()
       return
     }
 
-    if (text.indexOf("OMARCHY_FILE:") === 0) {
-      var filepath = markerValue(text, "OMARCHY_FILE:")
+    if (text.indexOf("YTDLP_FILE:") === 0) {
+      var filepath = markerValue(text, "YTDLP_FILE:")
       if (typeof filepath !== "string" || filepath === "" || filepath === "NA") {
         job._recordError = true
         notifySoon()
@@ -412,8 +412,8 @@ Item {
       return
     }
 
-    if (text.indexOf("OMARCHY_INFO:") === 0) {
-      var info = markerValue(text, "OMARCHY_INFO:")
+    if (text.indexOf("YTDLP_INFO:") === 0) {
+      var info = markerValue(text, "YTDLP_INFO:")
       if (typeof info !== "string" || info === "" || info === "NA") {
         job._recordError = true
         notifySoon()
@@ -425,8 +425,8 @@ Item {
       return
     }
 
-    if (text.indexOf("OMARCHY_DL:") === 0) {
-      var parts = text.slice("OMARCHY_DL:".length).split("|")
+    if (text.indexOf("YTDLP_DL:") === 0) {
+      var parts = text.slice("YTDLP_DL:".length).split("|")
       var downloaded = number(parts[0])
       var total = number(parts[1])
       if (!(total > 0)) total = number(parts[2])
