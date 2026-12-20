@@ -250,13 +250,19 @@ The settings page writes plain values into this widget's inline entry in
 | `audioDir` | `~/Music` | Default audio folder |
 | `videoDir` | `~/Videos` | Default video folder |
 | `favorites` | empty | Comma-separated extra folder shortcuts |
-| `filenameTemplate` | `%(title)s.%(ext)s` | yt-dlp output template |
+| `filenameTemplate` | `%(title)s.%(ext)s` | Relative yt-dlp output template (no absolute path, `..`, or `TYPE:` prefix) |
 | `cookiesBrowser` | `none` | `chromium`, `chrome`, `brave`, `firefox`, or `edge` |
 | `playlists` | `false` | Download full playlists |
 | `embedMetadata` | `true` | Write tags |
 | `embedThumbnail` | `true` | Embed cover art in audio |
 | `notifications` | `true` | Desktop notification on finish/failure |
 | `autoPaste` | `true` | Prefill an empty field from the clipboard |
+
+The filename template must stay relative to the output folder: absolute paths,
+`..` components and `TYPE:` prefixes are rejected before yt-dlp is started,
+because they would override the staging path. yt-dlp is also invoked with
+`--ignore-config`, so a local yt-dlp config file cannot reintroduce path or
+filesystem options that bypass staging.
 
 ## IPC
 

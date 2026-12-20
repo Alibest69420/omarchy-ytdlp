@@ -122,7 +122,7 @@ class PublishDownloadsTests(unittest.TestCase):
         mod = load_module()
         real_link = mod.os.link
 
-        def refuse_link(_src, _dst):
+        def refuse_link(_src, _dst, **_kwargs):
             raise FileExistsError(17, "File exists", str(final))
 
         mod.os.link = refuse_link
@@ -215,6 +215,49 @@ class PublishDownloadsTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(final.exists())
+
+    def test_final_writes_use_pinned_directory_fds(self) -> None:
+        # The final write must use linkat/renameat with pinned dir fds, not a
+        # path re-opened after validation (which a parent swap could redirect).
+        approved_source, approved_final = self.staged("approved.opus")
+        plain_source, plain_final = self.staged("plain.opus")
+        approved_final.write_bytes(b"old")
+        mod = load_module()
+        real_link, real_replace = mod.os.link, mod.os.replace
+        link_kwargs, replace_kwargs = [], []
+
+        def capture_link(src, dst, **kwargs):
+            link_kwargs.append(kwargs)
+            return real_link(src, dst, **kwargs)
+
+        def capture_replace(src, dst, **kwargs):
+            replace_kwargs.append(kwargs)
+            return real_replace(src, dst, **kwargs)
+
+        mod.os.link = capture_link
+        mod.os.replace = capture_replace
+        payload = json.dumps(self.payload(
+            [{"staged": str(approved_source), "final": str(approved_final), "info": ""},
+             {"staged": str(plain_source), "final": str(plain_final), "info": ""}],
+            approved=[approved_final])) + "\n"
+        stdin, stdout, stderr = sys.stdin, sys.stdout, sys.stderr
+        sys.stdin = io.StringIO(payload)
+        sys.stdout = io.StringIO()
+        sys.stderr = io.StringIO()
+        try:
+            code = mod.main()
+        finally:
+            sys.stdin, sys.stdout, sys.stderr = stdin, stdout, stderr
+            mod.os.link, mod.os.replace = real_link, real_replace
+
+        self.assertEqual(code, 0, sys.stderr)
+        self.assertEqual(len(link_kwargs), 1)
+        self.assertEqual(len(replace_kwargs), 1)
+        for kwargs in (link_kwargs[0], replace_kwargs[0]):
+            self.assertIn("src_dir_fd", kwargs)
+            self.assertIn("dst_dir_fd", kwargs)
+            self.assertIsInstance(kwargs["src_dir_fd"], int)
+            self.assertIsInstance(kwargs["dst_dir_fd"], int)
 
     def test_invalid_manifest_rejected(self) -> None:
         for payload in ({"outdir": str(self.outdir), "stagedir": str(self.stage),

@@ -20,6 +20,11 @@ os.replace; every other destination is published with an atomic os.link that
 fails if the file exists. A file that appears after the pre-scan is therefore
 refused, not overwritten.
 
+The output tree is pinned with directory file descriptors. Every path component
+is opened with O_DIRECTORY|O_NOFOLLOW once, and the final write uses those
+descriptors (linkat/renameat via dir_fd). A parent directory swapped after
+validation cannot redirect an approved replacement outside the selected folder.
+
 An occupied, unapproved destination stops the run before anything is published:
 {"status": "conflict", "conflicts": [{"file": "..."}]} is printed and exit code
 is 3, so the caller can ask the user. A destination that appears mid-publish is
@@ -37,15 +42,11 @@ import sys
 from pathlib import Path
 
 CONFLICT_EXIT = 3
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 def log(message: str) -> None:
     print(f"publish-downloads: {message}", file=sys.stderr)
-
-
-def occupied(path: Path) -> bool:
-    # lexists: even a dangling symlink at the destination counts as taken.
-    return os.path.lexists(path)
 
 
 class DestinationExists(Exception):
@@ -76,100 +77,88 @@ def approved_paths(raw: object, root_lexical: Path) -> set[str]:
     return approved
 
 
-def staging_dir(raw: object, root_lexical: Path, root_resolved: Path) -> tuple[Path, Path]:
-    """Validate the private staging directory is a fresh child of outdir."""
-    stage = absolute(raw, "stagedir")
-    if stage.parent != root_lexical:
-        raise ValueError("staging dir is not a direct child of the output dir")
-    if not stage.name.startswith(".ytdlp-stage."):
-        raise ValueError("unexpected staging dir name")
-    if stage.is_symlink():
-        raise ValueError("staging dir is a symlink")
-    if stat.S_IMODE(stage.stat().st_mode) != 0o700:
-        raise ValueError("staging dir is not mode 0700")
-    resolved = stage.resolve(strict=True)
-    if not resolved.is_relative_to(root_resolved):
-        raise ValueError("staging dir resolves outside the output dir")
-    return stage, resolved
-
-
-def safe_file(raw: object, root_lexical: Path, root_resolved: Path, label: str) -> Path:
-    """Return a resolved regular file inside root, rejecting symlinks/escapes."""
-    lexical = absolute(raw, label)
-    if not lexical.is_relative_to(root_lexical):
+def parts_under(path: Path, root: Path, label: str) -> list[str]:
+    """Return the path components below root, rejecting escapes."""
+    if not path.is_relative_to(root):
         raise ValueError(f"{label} is outside its root")
-    relative = lexical.relative_to(root_lexical)
+    relative = path.relative_to(root)
     if not relative.parts:
-        raise ValueError(f"{label} is the root itself")
+        raise ValueError(f"{label} is its root")
+    return list(relative.parts)
 
-    current = root_lexical
-    for part in relative.parts:
-        current = current / part
+
+def close_all(fds: list[int]) -> None:
+    for fd in fds:
         try:
-            mode = current.lstat().st_mode
-        except FileNotFoundError:
-            raise ValueError(f"{label} is missing")
-        if stat.S_ISLNK(mode):
-            raise ValueError(f"{label} uses a symlink")
+            os.close(fd)
+        except OSError:
+            pass
 
-    resolved = lexical.resolve(strict=True)
-    if not resolved.is_relative_to(root_resolved):
-        raise ValueError(f"{label} resolves outside its root")
-    info = resolved.stat()
+
+def open_parent(base_fd: int, parts: list[str], create: bool) -> tuple[int, list[int]]:
+    """Pin the directory holding parts[-1]; return it and all fds opened."""
+    opened: list[int] = []
+    current = base_fd
+    try:
+        for part in parts[:-1]:
+            try:
+                fd = os.open(part, DIR_FLAGS, dir_fd=current)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=current)
+                fd = os.open(part, DIR_FLAGS, dir_fd=current)
+            opened.append(fd)
+            current = fd
+        return current, opened
+    except Exception:
+        close_all(opened)
+        raise
+
+
+def entry_info(dir_fd: int, name: str) -> os.stat_result | None:
+    """Stat a name relative to a pinned dir, without following symlinks."""
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def validate_source(dir_fd: int, name: str) -> None:
+    info = entry_info(dir_fd, name)
+    if info is None:
+        raise ValueError("staged file is missing")
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("staged file is a symlink")
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{label} is not a regular file")
+        raise ValueError("staged file is not regular")
     if info.st_nlink != 1:
-        raise ValueError(f"{label} has multiple hard links")
-    return resolved
+        raise ValueError("staged file has multiple hard links")
 
 
-def final_target(raw: object, root_lexical: Path) -> Path:
-    """Validate that a final destination is lexically inside the output dir."""
-    lexical = absolute(raw, "final")
-    if not lexical.is_relative_to(root_lexical):
-        raise ValueError("final destination is outside the output dir")
-    relative = lexical.relative_to(root_lexical)
-    if not relative.parts:
-        raise ValueError("final destination is the output dir itself")
-    return lexical
-
-
-def prepare_parent(final: Path, root_lexical: Path, root_resolved: Path) -> None:
-    """Create missing parent directories, refusing any symlink in the path."""
-    relative = final.relative_to(root_lexical)
-    current = root_lexical
-    for part in relative.parts[:-1]:
-        current = current / part
-        try:
-            mode = current.lstat().st_mode
-        except FileNotFoundError:
-            current.mkdir()
-            mode = current.lstat().st_mode
-        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-            raise ValueError("unsafe parent directory")
-    if not current.resolve(strict=True).is_relative_to(root_resolved):
-        raise ValueError("parent resolves outside the output dir")
-
-
-def publish(temp: Path, final: Path, replace_ok: bool) -> None:
-    """Atomically put `temp` at `final`; never replace unless approved."""
+def publish(pinned_source_fd: int, source_name: str,
+            pinned_final_fd: int, final_name: str, replace_ok: bool) -> None:
+    """Atomically publish the pinned source; never replace without approval."""
     if replace_ok:
-        os.replace(temp, final)
+        os.replace(source_name, final_name,
+                   src_dir_fd=pinned_source_fd, dst_dir_fd=pinned_final_fd)
         return
     try:
-        os.link(temp, final)
+        os.link(source_name, final_name,
+                src_dir_fd=pinned_source_fd, dst_dir_fd=pinned_final_fd,
+                follow_symlinks=False)
     except FileExistsError:
         raise DestinationExists
     try:
-        temp.unlink()
+        os.unlink(source_name, dir_fd=pinned_source_fd)
     except FileNotFoundError:
         pass
 
 
-def report_conflicts(conflicts: list[Path]) -> None:
+def report_conflicts(conflicts: list[str]) -> None:
     print(json.dumps({
         "status": "conflict",
-        "conflicts": [{"file": str(path)} for path in conflicts],
+        "conflicts": [{"file": path} for path in conflicts],
     }))
 
 
@@ -181,7 +170,7 @@ def main() -> int:
     try:
         payload = json.loads(line)
         out_lexical = absolute(payload.get("outdir"), "outdir")
-        stage_raw = payload.get("stagedir")
+        stage_lexical = absolute(payload.get("stagedir"), "stagedir")
         approved_raw = payload.get("approved", [])
         if not isinstance(approved_raw, list):
             raise ValueError("invalid approved")
@@ -192,64 +181,91 @@ def main() -> int:
         log("invalid manifest")
         return 2
 
-    try:
-        out_resolved = out_lexical.resolve(strict=True)
-    except OSError:
-        log("output directory is missing")
+    approved = approved_paths(approved_raw, out_lexical)
+    if stage_lexical.parent != out_lexical:
+        log("invalid staging directory")
         return 1
-    if not out_resolved.is_dir():
-        log("output directory is missing")
-        return 1
-
-    try:
-        stage_lexical, stage_resolved = staging_dir(stage_raw, out_lexical, out_resolved)
-    except Exception:
+    if not stage_lexical.name.startswith(".ytdlp-stage."):
         log("invalid staging directory")
         return 1
 
-    approved = approved_paths(approved_raw, out_lexical)
-
-    # Validate every record and refuse occupied unapproved destinations before
-    # publishing anything. The caller can then ask the user about all of them.
+    # Pin the output root and staging directory by descriptor. O_NOFOLLOW
+    # rejects a symlink root and prevents a late redirect of the whole tree.
+    fds: list[int] = []
     try:
-        targets: list[tuple[Path, Path, str]] = []
-        conflicts: list[Path] = []
+        root_fd = os.open(out_lexical, DIR_FLAGS)
+    except OSError:
+        log("output directory is missing or not a directory")
+        return 1
+    fds.append(root_fd)
+
+    try:
+        stage_info = entry_info(root_fd, stage_lexical.name)
+        if (stage_info is None or stat.S_ISLNK(stage_info.st_mode)
+                or not stat.S_ISDIR(stage_info.st_mode)
+                or stat.S_IMODE(stage_info.st_mode) != 0o700):
+            log("invalid staging directory")
+            return 1
+        try:
+            stage_fd = os.open(stage_lexical.name, DIR_FLAGS, dir_fd=root_fd)
+        except OSError:
+            log("invalid staging directory")
+            return 1
+        fds.append(stage_fd)
+
+        # Validate every record and pin both directories before touching any
+        # destination. Missing parents of final paths are created once, through
+        # the pinned output root.
+        targets: list[tuple[int, str, int, str, str, str]] = []
+        conflicts: list[str] = []
         for record in records:
             if not isinstance(record, dict):
                 raise ValueError("invalid record")
-            staged = safe_file(record.get("staged"), stage_lexical, stage_resolved, "staged")
-            final = final_target(record.get("final"), out_lexical)
+            staged = absolute(record.get("staged"), "staged")
+            final = absolute(record.get("final"), "final")
+            staged_parts = parts_under(staged, stage_lexical, "staged")
+            final_parts = parts_under(final, out_lexical, "final")
+
+            source_parent_fd, source_opened = open_parent(stage_fd, staged_parts, False)
+            fds.extend(source_opened)
+            validate_source(source_parent_fd, staged_parts[-1])
+
+            final_parent_fd, final_opened = open_parent(root_fd, final_parts, True)
+            fds.extend(final_opened)
+
             info = record.get("info")
             info = info if isinstance(info, str) else ""
-            targets.append((staged, final, info))
-            if str(final) not in approved and occupied(final):
-                conflicts.append(final)
+            targets.append((source_parent_fd, staged_parts[-1],
+                            final_parent_fd, final_parts[-1], str(final), info))
+            if str(final) not in approved and entry_info(final_parent_fd, final_parts[-1]) is not None:
+                conflicts.append(str(final))
     except Exception:
         log("invalid publish record")
+        close_all(fds)
         return 1
 
     if conflicts:
         report_conflicts(conflicts)
+        close_all(fds)
         return CONFLICT_EXIT
 
     published: list[dict] = []
-    races: list[Path] = []
+    races: list[str] = []
     failures = 0
-    for staged, final, info in targets:
+    for source_fd, source_name, final_fd, final_name, final_path, info in targets:
         try:
-            # yt-dlp creates directories for templates with subfolders; do the
-            # same here, but never follow a symlink while creating them.
-            prepare_parent(final, out_lexical, out_resolved)
-            publish(staged, final, str(final) in approved)
-            published.append({"file": str(final), "info": info})
+            publish(source_fd, source_name, final_fd, final_name,
+                    final_path in approved)
+            published.append({"file": final_path, "info": info})
         except DestinationExists:
             log("destination exists")
-            races.append(final)
+            races.append(final_path)
             failures += 1
         except Exception:
             log("refused or failed a file publication")
             failures += 1
 
+    close_all(fds)
     if races:
         report_conflicts(races)
         return 1

@@ -230,7 +230,31 @@ Item {
 
   // Before downloading, ask yt-dlp which files it would write (no download)
   // and pause for the user if any of them already exist.
+  // An absolute template (or one with traversal) overrides -P and makes
+  // yt-dlp write outside the staging directory before this app can check the
+  // result. Only relative, stage-contained templates are accepted.
+  function safeTemplate(raw) {
+    var value = String(raw || "").trim()
+    if (value === "") return "%(title)s.%(ext)s"
+    if (value.indexOf(String.fromCharCode(0)) >= 0) return ""
+    if (value.charAt(0) === "/" || value.charAt(0) === "\\" || value.charAt(0) === "~") return ""
+    if (/^[A-Za-z]:/.test(value)) return ""
+    // yt-dlp's "TYPE:template" prefix overrides where a file category is
+    // written; the user template must never control those paths.
+    if (/^[A-Za-z][A-Za-z0-9]*:/.test(value)) return ""
+    var parts = value.split(/[\\/]/)
+    for (var i = 0; i < parts.length; i++)
+      if (parts[i] === ".." || parts[i] === ".") return ""
+    return value
+  }
+
   function startProbe(job) {
+    var template = safeTemplate(job.template)
+    if (template === "") {
+      finishJob(job, "error", "The filename template must be a relative path inside the output folder")
+      return
+    }
+    job.template = template
     job.status = "starting"
     job._stage = "download"
     probeJobId = job.id
@@ -328,12 +352,16 @@ Item {
     // with --skip-download, without downloading) and writes nothing else.
     var args = probe ? [
       "yt-dlp",
+      // User config files can add filesystem options (-P, -o, --paths,
+      // --exec) that bypass staging; never load them.
+      "--ignore-config",
       "--no-colors",
       "--no-warnings",
       "--skip-download",
       "--print", "before_dl:YTDLP_DEST:%(filename)j"
     ] : [
       "yt-dlp",
+      "--ignore-config",
       "--newline",
       "--no-colors",
       "--progress",
