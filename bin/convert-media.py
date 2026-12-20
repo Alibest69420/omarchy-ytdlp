@@ -9,7 +9,8 @@ The QML engine sends one JSON line on stdin:
         {"file": "/home/user/Music/id.wav", "info": "/run/user/1000/id.info.json"}
       ],
       "target": "ac3",          # ac3 | eac3 | wv | av1 | vp9
-      "bitrate": "640"          # kbps for ac3/eac3, "" otherwise
+      "bitrate": "640",         # kbps for ac3/eac3, "" otherwise
+      "approved": ["/home/user/Music/track.ac3"]  # destinations the user confirmed
     }
 
 Only the AC-3, E-AC-3, WavPack, AV1 and VP9 targets are accepted; every other
@@ -17,19 +18,24 @@ format is handled by yt-dlp itself. The helper converts each allow-listed
 file, renames the result into place, removes the intermediate, and prints the
 converted records on stdout so bin/embed-metadata.py tags the final files.
 
-The manifest may carry "onConflict": "ask" (the default) or "overwrite". In
-"ask" mode the destinations are checked before anything is converted: if a
-converted file would replace an existing file, nothing is converted, the
-conflicts are printed as
+"approved" holds the exact destinations the user confirmed for replacement.
+Before anything is converted every destination is checked: if a converted file
+would replace an existing file that the user did NOT approve, nothing is
+converted, the conflicts are printed as
 
     {"status": "conflict", "conflicts": [{"file": "/home/user/Music/x.ac3"}]}
 
-and the helper exits with code 3 so the caller can ask the user. Exit codes:
-0 success, 1 a record failed, 2 invalid manifest, 3 destination conflict.
-A destination that appears while the helper is running (after the pre-scan)
-is refused rather than replaced: the record fails with "destination exists"
-on stderr, and the refused destinations are printed as a conflict report on
-stdout (exit 1) so the caller can name the file.
+and the helper exits with code 3 so the caller can ask the user. Approved
+destinations are excluded from that report and are the only ones the helper
+may replace. All other outputs are published with an atomic link that fails
+if the destination exists.
+
+A destination that appears while the helper is running (after the pre-scan,
+or between the final check and the publish) is refused rather than replaced:
+the record fails with "destination exists" on stderr, and the refused
+destinations are printed as a conflict report on stdout (exit 1) so the caller
+can name the file. Exit codes: 0 success, 1 a record failed, 2 invalid
+manifest, 3 destination conflict.
 
 Security matches bin/embed-metadata.py: each file must resolve inside
 `outdir`, be a regular file with one hard link and no symlinks in its path.
@@ -64,6 +70,46 @@ def destination_for(source: Path, ext: str) -> Path:
 def occupied(path: Path) -> bool:
     # lexists: even a dangling symlink at the destination counts as taken.
     return os.path.lexists(path)
+
+
+def approved_paths(raw: object, root_lexical: Path) -> set[str]:
+    """Exact absolute destinations the user approved, confined to the outdir.
+
+    An approval is only honoured for a path inside the selected output
+    directory; anything else is ignored so a malformed manifest cannot widen
+    the set of files the helper is allowed to replace.
+    """
+    if not isinstance(raw, list):
+        return set()
+    approved: set[str] = set()
+    for value in raw:
+        try:
+            path = absolute(value, "approved")
+        except ValueError:
+            continue
+        if path.is_relative_to(root_lexical):
+            approved.add(str(path))
+    return approved
+
+
+def publish(temp: Path, final: Path, replace_ok: bool) -> None:
+    """Atomically put `temp` at `final`; never replace unless approved.
+
+    os.link is an atomic "create only if absent" operation, so no file can
+    appear in the gap between a check and the final write. Approved (or
+    in-place) destinations use os.replace, which is also atomic.
+    """
+    if replace_ok:
+        os.replace(temp, final)
+        return
+    try:
+        os.link(temp, final)
+    except FileExistsError:
+        raise DestinationExists
+    try:
+        temp.unlink()
+    except FileNotFoundError:
+        pass
 
 
 class DestinationExists(Exception):
@@ -150,10 +196,10 @@ def main() -> int:
                 raise ValueError("invalid bitrate")
         else:
             bitrate = ""
-        on_conflict = payload.get("onConflict", "ask")
-        if on_conflict not in ("ask", "overwrite"):
-            raise ValueError("invalid onConflict")
         out_lexical = absolute(payload.get("outdir"), "outdir")
+        approved_raw = payload.get("approved", [])
+        if not isinstance(approved_raw, list):
+            raise ValueError("invalid approved")
         records = payload.get("records")
         if not isinstance(records, list) or not records:
             raise ValueError("missing records")
@@ -170,26 +216,29 @@ def main() -> int:
         log("output directory is missing")
         return 1
 
-    if on_conflict == "ask":
-        conflicts: list[Path] = []
-        for record in records:
-            try:
-                if not isinstance(record, dict):
-                    continue
-                scan_source = safe_file(record.get("file"), out_lexical, out_resolved, "file")
-                scan_final = destination_for(scan_source, TARGETS[target]["ext"])
-                if scan_final != scan_source and occupied(scan_final):
-                    conflicts.append(scan_final)
-            except Exception:
-                # Invalid records are reported by the conversion pass.
+    approved = approved_paths(approved_raw, out_lexical)
+    conflicts: list[Path] = []
+    for record in records:
+        try:
+            if not isinstance(record, dict):
                 continue
-        if conflicts:
-            # Convert nothing until the caller's user has decided.
-            print(json.dumps({
-                "status": "conflict",
-                "conflicts": [{"file": str(path)} for path in conflicts],
-            }))
-            return CONFLICT_EXIT
+            scan_source = safe_file(record.get("file"), out_lexical, out_resolved, "file")
+            scan_final = destination_for(scan_source, TARGETS[target]["ext"])
+            # An approved destination is the one thing the user did decide to
+            # replace; every other existing destination needs a new decision.
+            if (scan_final != scan_source and occupied(scan_final)
+                    and str(scan_final) not in approved):
+                conflicts.append(scan_final)
+        except Exception:
+            # Invalid records are reported by the conversion pass.
+            continue
+    if conflicts:
+        # Convert nothing until the caller's user has decided about these.
+        print(json.dumps({
+            "status": "conflict",
+            "conflicts": [{"file": str(path)} for path in conflicts],
+        }))
+        return CONFLICT_EXIT
 
     converted_records: list[dict] = []
     race_conflicts: list[Path] = []
@@ -209,7 +258,10 @@ def main() -> int:
             specification = TARGETS[target]
             ext = specification["ext"]
             final = destination_for(source, ext)
-            if on_conflict == "ask" and final != source and occupied(final):
+            # In-place conversions replace their own source by definition;
+            # otherwise only paths the user approved may be replaced.
+            replace_ok = final == source or str(final) in approved
+            if not replace_ok and final != source and occupied(final):
                 # The destination appeared after the pre-scan; never replace a
                 # file without the caller's approval.
                 raise DestinationExists
@@ -223,11 +275,10 @@ def main() -> int:
             )
             if result.returncode != 0:
                 raise RuntimeError("ffmpeg could not convert the file")
-            if on_conflict == "ask" and final != source and occupied(final):
-                # Re-check after the encode: the destination may have appeared
-                # while ffmpeg was running.
-                raise DestinationExists
-            os.replace(temp, final)
+            # Publish atomically. For an unapproved destination os.link fails
+            # if anything was created during the encode, so no file can be
+            # replaced in the gap between the check and the final write.
+            publish(temp, final, replace_ok)
             temp = None
             if final != source:
                 os.remove(source)

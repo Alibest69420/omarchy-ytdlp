@@ -163,7 +163,9 @@ Item {
         fileCount: 0,
         conflicts: [],
         _stage: "",
-        _overwrite: false,
+        // Only the exact destinations shown to the user may be replaced.
+        _approved: [],
+        _plannedPaths: [],
         _recordError: false,
         _pendingFile: "",
         _pendingInfo: "",
@@ -258,7 +260,9 @@ Item {
 
   function startDestinationCheck(job, paths) {
     checkJobId = job.id
-    checkProc.payload = { paths: paths }
+    // Remember the plan so a "Continue" can re-check it before downloading.
+    job._plannedPaths = paths
+    checkProc.payload = { paths: paths, approved: job._approved }
     checkProc.command = ["python3", checkHelper]
     checkProc.running = true
   }
@@ -306,8 +310,10 @@ Item {
     ]
     if (!probe && job.embedMetadata)
       args.push("--print", "after_move:YTDLP_INFO:%(infojson_filename)j")
-    // Continue after a conflict: replace the existing file instead of reusing it.
-    if (!probe && job._overwrite) args.push("--force-overwrites")
+    // Only replace destinations the user explicitly approved. The destination
+    // check is re-run after the user's decision, so no other existing file is
+    // allowed to be replaced by this download.
+    if (!probe && job._approved.length > 0) args.push("--force-overwrites")
 
     args.push(job.playlists ? "--yes-playlist" : "--no-playlist")
     if (job.cookies && job.cookies !== "none") args.push("--cookies-from-browser", job.cookies)
@@ -496,9 +502,9 @@ Item {
       records: records,
       target: job.format,
       bitrate: effectiveBitrate(job),
-      // "ask" reports an existing destination instead of replacing it; the
-      // user's approval upgrades the run to "overwrite".
-      onConflict: job._overwrite ? "overwrite" : "ask"
+      // Only the exact destinations the user approved may be replaced; every
+      // other output is published without replacing an existing file.
+      approved: job._approved
     }
     convertProc.command = ["python3", convertHelper]
     convertProc.running = true
@@ -572,9 +578,10 @@ Item {
     return conflictMessage((job && job.conflicts) || [])
   }
 
-  // The user's decision on a paused job: continue replaces the existing files
-  // (the download or the conversion, whichever paused), stopping cancels the
-  // job (keeping the reason in its message) and leaves everything untouched.
+  // The user's decision on a paused job: continue applies ONLY to the files
+  // that were shown, stopping cancels the job (keeping the reason in its
+  // message) and leaves everything untouched. Approvals accumulate across
+  // prompts so a file accepted earlier does not have to be confirmed again.
   function resolveConflict(id, proceed) {
     var job = jobById(id)
     if (!job || job.status !== "confirming") return
@@ -582,12 +589,23 @@ Item {
       finishJob(job, "cancelled", conflictLabel(job))
       return
     }
-    job._overwrite = true
+    var seen = {}
+    for (var i = 0; i < job._approved.length; i++) seen[job._approved[i]] = true
+    for (var j = 0; j < job.conflicts.length; j++) {
+      var path = job.conflicts[j]
+      if (!seen[path]) {
+        job._approved.push(path)
+        seen[path] = true
+      }
+    }
     job.conflicts = []
     if (job._stage === "download") {
       job.status = "starting"
       notifyNow()
-      beginDownload(job)
+      // Re-check: a file that appeared after the prompt is a new conflict and
+      // must not be overwritten just because the user approved other files.
+      if (job._plannedPaths.length > 0) startDestinationCheck(job, job._plannedPaths)
+      else beginDownload(job)
       return
     }
     startConversion(job)
@@ -752,7 +770,8 @@ Item {
     job.fileCount = 0
     job.conflicts = []
     job._stage = ""
-    job._overwrite = false
+    job._approved = []
+    job._plannedPaths = []
     job._recordError = false
     job._pendingFile = ""
     job._pendingInfo = ""
@@ -922,11 +941,12 @@ Item {
   }
 
   // Private ffmpeg conversion for codecs yt-dlp cannot produce (AC-3, E-AC-3,
-  // WavPack, AV1 and VP9). The helper renames each result into place, removes
+  // WavPack, AV1 and VP9). The helper publishes each result atomically, removes
   // the intermediate, and returns the final file paths so the metadata helper
-  // sees the converted files. When a destination file already exists the run
-  // stops with exit code 3 and the job waits in "confirming" for the user's
-  // decision (resolveConflict).
+  // sees the converted files. An existing destination that the user did not
+  // approve stops the run with exit code 3 and the job waits in "confirming"
+  // for the user's decision (resolveConflict). Only approved destinations are
+  // replaced; other outputs are created atomically without replacing a file.
   Process {
     id: convertProc
     property var payload: ({})

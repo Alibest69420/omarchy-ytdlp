@@ -79,15 +79,15 @@ class ConvertMediaTests(unittest.TestCase):
         shutil.rmtree(self.top, ignore_errors=True)
 
     def payload(self, records: list[dict], target: str, bitrate: str | None = None,
-                on_conflict: str | None = None) -> dict:
+                approved: list[Path] | None = None) -> dict:
         payload = {
             "outdir": str(self.outdir),
             "records": records,
             "target": target,
             "bitrate": "" if bitrate is None else bitrate,
         }
-        if on_conflict is not None:
-            payload["onConflict"] = on_conflict
+        if approved is not None:
+            payload["approved"] = [str(path) for path in approved]
         return payload
 
     def run_helper(self, payload: dict) -> subprocess.CompletedProcess:
@@ -203,7 +203,7 @@ class ConvertMediaTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"previous conversion")
         self.assertTrue(media.exists())
 
-    def test_overwrite_mode_replaces_existing_destination(self) -> None:
+    def test_approved_destination_is_replaced(self) -> None:
         media = self.outdir / "track.wav"
         make_wav(media)
         existing = self.outdir / "track.ac3"
@@ -211,12 +211,97 @@ class ConvertMediaTests(unittest.TestCase):
 
         result = self.run_helper(self.payload(
             [{"file": str(media), "info": ""}], "ac3", "384",
-            on_conflict="overwrite"))
+            approved=[existing]))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotEqual(existing.read_bytes(), b"previous conversion")
         self.assertEqual(codec_of(existing, "a:0"), "ac3")
         self.assertFalse(media.exists())
+
+    def test_only_approved_destinations_are_replaced(self) -> None:
+        # A batch must never gain replacement rights for files that the user
+        # was not shown: only the approved one may be replaced.
+        approved_media = self.outdir / "approved.wav"
+        other_media = self.outdir / "other.wav"
+        make_wav(approved_media)
+        make_wav(other_media)
+        approved_final = self.outdir / "approved.ac3"
+        other_final = self.outdir / "other.ac3"
+        approved_final.write_bytes(b"approved old")
+        other_final.write_bytes(b"unapproved old")
+
+        result = self.run_helper(self.payload(
+            [{"file": str(approved_media), "info": ""},
+             {"file": str(other_media), "info": ""}],
+            "ac3", "384", approved=[approved_final]))
+
+        # The unapproved destination still needs a decision: nothing converts.
+        self.assertEqual(result.returncode, 3, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual([entry["file"] for entry in report["conflicts"]],
+                         [str(other_final)])
+        self.assertEqual(approved_final.read_bytes(), b"approved old")
+        self.assertEqual(other_final.read_bytes(), b"unapproved old")
+
+        # Once both are approved, only those two paths can be replaced.
+        result = self.run_helper(self.payload(
+            [{"file": str(approved_media), "info": ""},
+             {"file": str(other_media), "info": ""}],
+            "ac3", "384", approved=[approved_final, other_final]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(codec_of(approved_final, "a:0"), "ac3")
+        self.assertEqual(codec_of(other_final, "a:0"), "ac3")
+
+    def test_approved_path_outside_output_is_ignored(self) -> None:
+        media = self.outdir / "track.wav"
+        make_wav(media)
+        existing = self.outdir / "track.ac3"
+        existing.write_bytes(b"previous conversion")
+        decoy = self.outside / "track.ac3"
+        decoy.write_bytes(b"decoy")
+
+        result = self.run_helper(self.payload(
+            [{"file": str(media), "info": ""}], "ac3", "384",
+            approved=[decoy]))
+
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(existing.read_bytes(), b"previous conversion")
+        self.assertEqual(decoy.read_bytes(), b"decoy")
+
+    def test_destination_created_during_publish_is_not_replaced(self) -> None:
+        # The atomic publish must refuse a destination that appears after the
+        # final check, closing the gap between check and os.replace.
+        media = self.outdir / "track.wav"
+        make_wav(media)
+        existing = self.outdir / "track.ac3"
+        existing.write_bytes(b"previous conversion")
+        mod = load_module()
+        real_link = mod.os.link
+
+        def refuse_link(source, destination):
+            raise FileExistsError(17, "File exists", str(destination))
+
+        # The pre-scan and the pre-encode check see the destination as free;
+        # it only exists by the time the atomic publish runs.
+        mod.occupied = lambda path: False
+        mod.os.link = refuse_link
+        payload = json.dumps(self.payload(
+            [{"file": str(media), "info": ""}], "ac3", "384")) + "\n"
+        stdin, stdout, stderr = sys.stdin, sys.stdout, sys.stderr
+        sys.stdin = io.StringIO(payload)
+        sys.stdout = io.StringIO()
+        sys.stderr = io.StringIO()
+        try:
+            code = mod.main()
+            report = json.loads(sys.stdout.getvalue())
+        finally:
+            sys.stdin, sys.stdout, sys.stderr = stdin, stdout, stderr
+            mod.os.link = real_link
+
+        self.assertEqual(code, 1)
+        self.assertEqual(existing.read_bytes(), b"previous conversion")
+        self.assertEqual(report.get("status"), "conflict")
+        self.assertEqual(Path(report["conflicts"][0]["file"]).name, "track.ac3")
 
     def test_in_place_conversion_is_not_a_conflict(self) -> None:
         # AV1 targets the .mkv extension, so the destination is the source

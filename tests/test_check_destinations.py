@@ -53,6 +53,52 @@ class CheckDestinationsTests(unittest.TestCase):
         self.assertEqual(report["conflicts"], [{"file": str(existing)}])
         self.assertEqual(existing.read_bytes(), b"old")
 
+    def test_approved_destination_is_not_a_conflict(self) -> None:
+        existing = self.tmp / "song.opus"
+        existing.write_bytes(b"old")
+        fresh = self.tmp / "new.opus"
+        result = run_helper(json.dumps({
+            "paths": [str(existing), str(fresh)],
+            "approved": [str(existing)],
+        }))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report, {"status": "clear", "conflicts": []})
+        self.assertEqual(existing.read_bytes(), b"old")
+
+    def test_new_file_after_approval_is_still_a_conflict(self) -> None:
+        approved = self.tmp / "approved.opus"
+        approved.write_bytes(b"old")
+        appeared = self.tmp / "appeared.opus"
+        appeared.write_bytes(b"new")
+        result = run_helper(json.dumps({
+            "paths": [str(approved), str(appeared)],
+            "approved": [str(approved)],
+        }))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "conflict")
+        self.assertEqual(report["conflicts"], [{"file": str(appeared)}])
+
+    def test_approved_paths_are_normalized(self) -> None:
+        existing = self.tmp / "song.opus"
+        existing.write_bytes(b"old")
+        result = run_helper(json.dumps({
+            "paths": [str(existing)],
+            "approved": [str(self.tmp / "sub" / ".." / "song.opus")],
+        }))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "clear")
+
+    def test_invalid_approved_rejected(self) -> None:
+        for approved in ("x", [""], [1]):
+            with self.subTest(approved=approved):
+                result = run_helper(json.dumps({
+                    "paths": [str(self.tmp / "song.opus")],
+                    "approved": approved,
+                }))
+                self.assertEqual(result.returncode, 2)
+
     def test_dangling_symlink_counts_as_taken(self) -> None:
         link = self.tmp / "song.opus"
         link.symlink_to(self.tmp / "missing-target")

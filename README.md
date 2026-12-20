@@ -119,11 +119,13 @@ plugin. It:
   already exists in the output folder (including a converted file that would
   replace an existing one), the download pauses with a "<name> already exists
   in the same directory" notice and the popup opens with **Continue** (replace
-  the existing files) and **Stop** (keep them) buttons. Nothing is downloaded
+  the listed files) and **Stop** (keep them) buttons. Nothing is downloaded
   or replaced until you choose. Every conflicting file is
   listed under the row (collapsible with the caret button), so you can see
-  exactly what would be replaced before choosing. Nothing is replaced until
-  you choose; stopping keeps the reason visible on the job row.
+  exactly what would be replaced before choosing. **Continue only replaces
+  the files you were shown**; any other file that appears afterwards is refused
+  rather than replaced, and every other output is published atomically without
+  replacing an existing file. Stopping keeps the reason visible on the job row.
 
 ## Spotify link bypass
 
