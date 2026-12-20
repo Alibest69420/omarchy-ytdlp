@@ -239,9 +239,22 @@ Item {
     if (value.indexOf(String.fromCharCode(0)) >= 0) return ""
     if (value.charAt(0) === "/" || value.charAt(0) === "\\" || value.charAt(0) === "~") return ""
     if (/^[A-Za-z]:/.test(value)) return ""
-    // yt-dlp's "TYPE:template" prefix overrides where a file category is
-    // written; the user template must never control those paths.
-    if (/^[A-Za-z][A-Za-z0-9]*:/.test(value)) return ""
+    if (/:[\\/]/.test(value)) return ""
+    // Only yt-dlp's real OUTTMPL_TYPES keys (and comma-separated lists of
+    // them) redirect a file category. Ordinary text before a colon, such as
+    // "Song: Title", is a literal relative filename and stays in staging.
+    var categories = [
+      "chapter", "subtitle", "thumbnail", "description", "annotation", "infojson",
+      "link", "pl_video", "pl_thumbnail", "pl_description", "pl_infojson"
+    ]
+    var colon = value.indexOf(":")
+    if (colon > 0) {
+      var names = value.slice(0, colon).toLowerCase().split(",")
+      var allCategories = true
+      for (var c = 0; c < names.length; c++)
+        if (categories.indexOf(names[c]) < 0) allCategories = false
+      if (allCategories) return ""
+    }
     var parts = value.split(/[\\/]/)
     for (var i = 0; i < parts.length; i++)
       if (parts[i] === ".." || parts[i] === ".") return ""
