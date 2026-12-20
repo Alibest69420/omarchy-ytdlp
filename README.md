@@ -176,6 +176,13 @@ Instead:
 5. The helper overwrites and deletes the info JSON, ffmetadata file, leftover
    thumbnails and the temporary directory immediately after the tags are written.
 
+Downloads never write directly into the chosen folder. yt-dlp writes into a
+fresh mode-0700 staging directory inside it; `bin/publish-downloads.py` then
+moves each file to its final path. Only destinations you approved may be
+replaced (atomic `os.replace`); every other output is published atomically with
+`os.link`, which refuses a file that appeared mid-run instead of overwriting
+it. The staging directory is removed when the job finishes.
+
 With an ID-only filename template, the title, artist and tag values never enter
 a child process command line. The media URL is still passed to yt-dlp as usual.
 The embedded tags remain in the media file by design. For private media, use

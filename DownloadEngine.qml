@@ -31,6 +31,7 @@ Item {
   property int statJobId: -1
   property int metadataJobId: -1
   property int convertJobId: -1
+  property int publishJobId: -1
   property int probeJobId: -1
   property int checkJobId: -1
   property bool _dirty: false
@@ -49,6 +50,12 @@ Item {
 
   readonly property string checkHelper: {
     var raw = String(Qt.resolvedUrl("bin/check-destinations.py"))
+    if (raw.indexOf("file://") === 0) raw = raw.slice(7)
+    try { return decodeURIComponent(raw) } catch (error) { return raw }
+  }
+
+  readonly property string publishHelper: {
+    var raw = String(Qt.resolvedUrl("bin/publish-downloads.py"))
     if (raw.indexOf("file://") === 0) raw = raw.slice(7)
     try { return decodeURIComponent(raw) } catch (error) { return raw }
   }
@@ -92,6 +99,15 @@ Item {
     if (value === "~") return home()
     if (value.indexOf("~/") === 0) return home() + value.slice(1)
     return value
+  }
+
+  // Helpers require an absolute outdir. A bare relative setting is treated as
+  // relative to the home directory instead of the shell's unknown CWD.
+  function absoluteDir(job) {
+    var value = expandPath(job.dir)
+    if (value.indexOf("/") !== 0) value = home() + "/" + value
+    var trimmed = value.replace(/\/+$/, "")
+    return trimmed === "" ? "/" : trimmed
   }
 
   function jobById(id) {
@@ -166,6 +182,10 @@ Item {
         // Only the exact destinations shown to the user may be replaced.
         _approved: [],
         _plannedPaths: [],
+        // yt-dlp writes into a private staging dir inside the output folder;
+        // the publish helper moves files into their final paths atomically.
+        _stageDir: "",
+        _publishRecords: [],
         _recordError: false,
         _pendingFile: "",
         _pendingInfo: "",
@@ -267,8 +287,9 @@ Item {
     checkProc.running = true
   }
 
-  // Start the real download. Metadata and thumbnails go through a private
-  // tmpfs directory first.
+  // Start the real download. The private metadata directory (tmpfs) is created
+  // first when needed; the staging directory is always created next so yt-dlp
+  // never writes directly into the user's output folder.
   function beginDownload(job) {
     if (job.embedMetadata || job.embedThumbnail) {
       var base = Quickshell.env("XDG_RUNTIME_DIR") || "/dev/shm"
@@ -277,7 +298,22 @@ Item {
       return
     }
 
-    startProc(job)
+    prepareStage(job)
+  }
+
+  function prepareStage(job) {
+    var base = absoluteDir(job)
+    stageDirProc.command = ["mktemp", "-d", base + "/.ytdlp-stage.XXXXXXXX"]
+    stageDirProc.running = true
+  }
+
+  // A staging directory must be a fresh, direct child of the chosen output
+  // directory so the publish helper can atomically link or rename its files.
+  function isStageDir(job, dir) {
+    var base = absoluteDir(job)
+    var prefix = base + "/.ytdlp-stage."
+    return dir.indexOf(prefix) === 0 && dir.length > prefix.length
+      && dir.lastIndexOf("/") === prefix.lastIndexOf("/")
   }
 
   function startProc(job) {
@@ -310,14 +346,13 @@ Item {
     ]
     if (!probe && job.embedMetadata)
       args.push("--print", "after_move:YTDLP_INFO:%(infojson_filename)j")
-    // Only replace destinations the user explicitly approved. The destination
-    // check is re-run after the user's decision, so no other existing file is
-    // allowed to be replaced by this download.
-    if (!probe && job._approved.length > 0) args.push("--force-overwrites")
-
+    // The real download writes only into this job's private staging directory,
+    // never into the user's output folder, so yt-dlp needs no overwrite
+    // permission. The publish helper decides atomically which staged files may
+    // replace an existing destination.
     args.push(job.playlists ? "--yes-playlist" : "--no-playlist")
     if (job.cookies && job.cookies !== "none") args.push("--cookies-from-browser", job.cookies)
-    args.push("-P", expandPath(job.dir))
+    args.push("-P", probe ? absoluteDir(job) : job._stageDir)
     args.push("-o", job.template || "%(title)s.%(ext)s")
 
     if (!probe && job.embedMetadata) {
@@ -400,17 +435,25 @@ Item {
     }
 
     if (text.indexOf("YTDLP_FILE:") === 0) {
-      var filepath = markerValue(text, "YTDLP_FILE:")
-      if (typeof filepath !== "string" || filepath === "" || filepath === "NA") {
+      var staged = markerValue(text, "YTDLP_FILE:")
+      if (typeof staged !== "string" || staged === "" || staged === "NA") {
         job._recordError = true
         notifySoon()
         return
       }
-      job.filepath = filepath
+      var dest = finalPath(job, staged)
+      if (dest === "") {
+        job._recordError = true
+        notifySoon()
+        return
+      }
+      job.filepath = dest
       job.fileCount = Number(job.fileCount || 0) + 1
       if (!job.files) job.files = []
-      job.files.push(job.filepath)
-      job._pendingFile = job.filepath
+      job.files.push(dest)
+      if (!job._publishRecords) job._publishRecords = []
+      job._publishRecords.push({ staged: staged, final: dest, info: "" })
+      job._pendingFile = dest
       pairManifest(job)
       job.progress = 100
       job.status = "processing"
@@ -466,9 +509,27 @@ Item {
   function pairManifest(job) {
     if (job._pendingFile === "" || job._pendingInfo === "") return
     job.manifest.push({ file: job._pendingFile, info: job._pendingInfo })
+    for (var i = 0; i < job._publishRecords.length; i++)
+      if (job._publishRecords[i].final === job._pendingFile)
+        job._publishRecords[i].info = job._pendingInfo
     job._pendingFile = ""
     job._pendingInfo = ""
     notifySoon()
+  }
+
+  // Map a file yt-dlp wrote in the staging dir to its final destination. The
+  // staging dir is a direct child of the output folder, so only the relative
+  // part of the path is carried over. Reject any traversal in that part.
+  function finalPath(job, staged) {
+    var stage = String(job._stageDir || "").replace(/\/+$/, "")
+    var value = String(staged || "")
+    var prefix = stage + "/"
+    if (stage === "" || value.indexOf(prefix) !== 0) return ""
+    var relative = value.slice(prefix.length)
+    var parts = relative.split("/")
+    for (var i = 0; i < parts.length; i++)
+      if (parts[i] === "" || parts[i] === "." || parts[i] === "..") return ""
+    return absoluteDir(job) + "/" + relative
   }
 
   function number(value) {
@@ -481,6 +542,23 @@ Item {
     var digits = String(job.quality === "best" ? "640" : job.quality)
       .replace(/[^0-9]/g, "")
     return digits === "" ? "640" : digits
+  }
+
+  // Publish staged files into the output folder. Only paths the user approved
+  // may replace an existing file; every other output is created atomically.
+  function startPublish(job) {
+    job.status = "processing"
+    job.conflicts = []
+    notifyNow()
+    publishJobId = job.id
+    publishProc.payload = {
+      outdir: absoluteDir(job),
+      stagedir: job._stageDir,
+      records: job._publishRecords,
+      approved: job._approved
+    }
+    publishProc.command = ["python3", publishHelper]
+    publishProc.running = true
   }
 
   function startConversion(job) {
@@ -498,7 +576,7 @@ Item {
     notifyNow()
     convertJobId = job.id
     convertProc.payload = {
-      outdir: expandPath(job.dir),
+      outdir: absoluteDir(job),
       records: records,
       target: job.format,
       bitrate: effectiveBitrate(job),
@@ -516,7 +594,7 @@ Item {
     metadataJobId = job.id
     metadataProc.payload = {
       private_dir: job.privateDir,
-      outdir: expandPath(job.dir),
+      outdir: absoluteDir(job),
       records: job.manifest
     }
     metadataProc.command = ["python3", metadataHelper]
@@ -608,6 +686,12 @@ Item {
       else beginDownload(job)
       return
     }
+    if (job._stage === "publish") {
+      // The staged files are still intact; retry publication with the newly
+      // approved destinations added to the allowlist.
+      startPublish(job)
+      return
+    }
     startConversion(job)
   }
 
@@ -628,12 +712,30 @@ Item {
     return ""
   }
 
-  function cleanupPrivate(job) {
-    if (!job || !job.privateDir) return
-    var dir = String(job.privateDir)
-    job.privateDir = ""
-    if (dir.indexOf("ytdlp-private.") >= 0)
-      Quickshell.execDetached(["rm", "-rf", "--", dir])
+  function cleanupTemp(job) {
+    if (!job) return
+    if (job.privateDir) {
+      var priv = String(job.privateDir)
+      job.privateDir = ""
+      if (priv.indexOf("ytdlp-private.") >= 0)
+        Quickshell.execDetached(["rm", "-rf", "--", priv])
+    }
+    if (job._stageDir) {
+      var stage = String(job._stageDir)
+      job._stageDir = ""
+      if (isStageDir(job, stage))
+        Quickshell.execDetached(["rm", "-rf", "--", stage])
+      job._publishRecords = []
+    }
+  }
+
+  function cleanupStage(job) {
+    if (!job || !job._stageDir) return
+    var stage = String(job._stageDir)
+    job._stageDir = ""
+    if (isStageDir(job, stage))
+      Quickshell.execDetached(["rm", "-rf", "--", stage])
+    job._publishRecords = []
   }
 
   function startStat(job) {
@@ -664,7 +766,7 @@ Item {
       job.progress = 0
     }
 
-    cleanupPrivate(job)
+    cleanupTemp(job)
     activeJobId = -1
     cancelRequested = false
     notifyNow()
@@ -715,6 +817,21 @@ Item {
       }
     }
 
+    if (!job._publishRecords || job._publishRecords.length === 0) {
+      finishJob(job, "error", "No files were produced to publish")
+      return
+    }
+
+    startPublish(job)
+  }
+
+  function afterPublish(job, records) {
+    job.manifest = records
+    job.fileCount = records.length
+    if (records.length > 0) job.filepath = records[records.length - 1].file
+    // All staged files have been moved into place by the helper.
+    cleanupStage(job)
+
     if (Formats.needsConversion(job.format)) {
       startConversion(job)
       return
@@ -734,7 +851,7 @@ Item {
     var job = jobs[index]
     if (job.status === "queued") {
       job.status = "cancelled"
-      cleanupPrivate(job)
+      cleanupTemp(job)
       notifyNow()
       return
     }
@@ -745,7 +862,9 @@ Item {
     if (probeProc.running) probeProc.running = false
     else if (checkProc.running) checkProc.running = false
     else if (privateDirProc.running) privateDirProc.running = false
+    else if (stageDirProc.running) stageDirProc.running = false
     else if (proc.running) proc.running = false
+    else if (publishProc.running) publishProc.running = false
     else if (convertProc.running) convertProc.running = false
     else if (metadataProc.running) metadataProc.running = false
     else finishJob(job, "cancelled", "")
@@ -755,7 +874,7 @@ Item {
     var job = jobById(id)
     if (!job) return
     if (job.status !== "error" && job.status !== "cancelled") return
-    cleanupPrivate(job)
+    cleanupTemp(job)
     job.status = "queued"
     job.progress = 0
     job.downloaded = 0
@@ -770,6 +889,8 @@ Item {
     job.fileCount = 0
     job.conflicts = []
     job._stage = ""
+    job._stageDir = ""
+    job._publishRecords = []
     job._approved = []
     job._plannedPaths = []
     job._recordError = false
@@ -784,7 +905,7 @@ Item {
     for (var i = 0; i < jobs.length; i++) {
       var status = jobs[i].status
       if (status === "done" || status === "error" || status === "cancelled") {
-        cleanupPrivate(jobs[i])
+        cleanupTemp(jobs[i])
         continue
       }
       kept.push(jobs[i])
@@ -906,6 +1027,39 @@ Item {
       }
       job.privateDir = dir
       engine.notifyNow()
+      engine.prepareStage(job)
+    }
+  }
+
+  // Staging is created inside the output directory (same filesystem, so the
+  // publish helper's atomic link/rename works). yt-dlp writes only here; no
+  // blanket --force-overwrites is needed and no user file can be clobbered.
+  Process {
+    id: stageDirProc
+    command: []
+    stdout: StdioCollector {
+      id: stageDirOut
+      waitForEnd: true
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      var job = engine.currentJob
+      if (!job) {
+        engine.pump()
+        return
+      }
+      var dir = String(stageDirOut.text || "").trim()
+      if (dir !== "" && engine.isStageDir(job, dir)) job._stageDir = dir
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode !== 0 || job._stageDir === "") {
+        engine.finishJob(job, "error", "Could not create a staging directory in the output folder")
+        return
+      }
+      engine.notifyNow()
       engine.startProc(job)
     }
   }
@@ -937,6 +1091,67 @@ Item {
       }
       if (exitCode === 0) engine.finishJob(job, "done", "")
       else engine.finishJob(job, "error", "Metadata could not be written privately")
+    }
+  }
+
+  // Publish the staged downloads. An existing destination that the user did
+  // not approve stops with exit code 3 and pauses the job for another decision;
+  // staged files stay intact until the user continues or stops.
+  Process {
+    id: publishProc
+    property var payload: ({})
+    command: ["python3", publishHelper]
+    stdinEnabled: true
+    onStarted: write(JSON.stringify(publishProc.payload) + "\n")
+    stdout: StdioCollector {
+      id: publishOut
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: publishErr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var job = engine.jobById(engine.publishJobId)
+      engine.publishJobId = -1
+      if (!job) {
+        engine.pump()
+        return
+      }
+      if (engine.cancelRequested || job.status === "cancelling") {
+        engine.cancelRequested = false
+        engine.finishJob(job, "cancelled", "")
+        return
+      }
+      if (exitCode === 3) {
+        var conflicts = engine.readConvertConflicts(publishOut.text)
+        if (!conflicts) {
+          engine.finishJob(job, "error", engine.conflictLabel(job))
+          return
+        }
+        job.status = "confirming"
+        job._stage = "publish"
+        job.conflicts = conflicts
+        engine.notifyNow()
+        engine.attention()
+        return
+      }
+      if (exitCode !== 0) {
+        var publishStderr = String(publishErr.text || "")
+        if (publishStderr.indexOf("destination exists") >= 0) {
+          var refused = engine.readConvertConflicts(publishOut.text)
+          engine.finishJob(job, "error", engine.conflictMessage(refused))
+          return
+        }
+        engine.finishJob(job, "error", "Could not publish the downloaded files")
+        return
+      }
+      var records = engine.readConvertResult(publishOut.text)
+      if (!records) {
+        engine.finishJob(job, "error", "The published file manifest was invalid")
+        return
+      }
+      engine.afterPublish(job, records)
     }
   }
 
