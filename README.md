@@ -260,9 +260,11 @@ The settings page writes plain values into this widget's inline entry in
 
 The filename template must stay relative to the output folder: absolute paths,
 `..` components and `TYPE:` prefixes are rejected before yt-dlp is started,
-because they would override the staging path. yt-dlp is also invoked with
-`--ignore-config`, so a local yt-dlp config file cannot reintroduce path or
-filesystem options that bypass staging.
+because they would override the staging path. `$` is rejected in the template
+and in the output/temporary paths: yt-dlp expands environment variables before
+preparing filenames, so a relative-looking template could otherwise become
+absolute. yt-dlp is also invoked with `--ignore-config`, so a local yt-dlp
+config file cannot reintroduce path or filesystem options that bypass staging.
 
 ## IPC
 

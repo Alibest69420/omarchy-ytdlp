@@ -236,6 +236,9 @@ Item {
   function safeTemplate(raw) {
     var value = String(raw || "").trim()
     if (value === "") return "%(title)s.%(ext)s"
+    // yt-dlp runs os.path.expandvars() on the template before substitution;
+    // a literal "$HOME/..." would expand to an absolute path and bypass -P.
+    if (value.indexOf("$") >= 0) return ""
     if (value.indexOf(String.fromCharCode(0)) >= 0) return ""
     if (value.charAt(0) === "/" || value.charAt(0) === "\\" || value.charAt(0) === "~") return ""
     if (/^[A-Za-z]:/.test(value)) return ""
@@ -261,10 +264,20 @@ Item {
     return value
   }
 
+  // yt-dlp also expandvars() the -P paths, so a "$" in a generated directory
+  // name could redirect its writes outside staging as well.
+  function envSafePath(path) {
+    return String(path || "").indexOf("$") < 0
+  }
+
   function startProbe(job) {
     var template = safeTemplate(job.template)
     if (template === "") {
-      finishJob(job, "error", "The filename template must be a relative path inside the output folder")
+      finishJob(job, "error", "The filename template must be a relative path without environment variables")
+      return
+    }
+    if (!envSafePath(absoluteDir(job))) {
+      finishJob(job, "error", "The output folder path contains a $ that yt-dlp would expand")
       return
     }
     job.template = template
@@ -354,6 +367,10 @@ Item {
   }
 
   function startProc(job) {
+    if (!envSafePath(job._stageDir) || !envSafePath(job.privateDir)) {
+      finishJob(job, "error", "A temporary directory path contains a $ that yt-dlp would expand")
+      return
+    }
     var command = buildCommand(job)
     lastCommand = command
     proc.command = command
